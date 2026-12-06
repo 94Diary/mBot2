@@ -26,11 +26,22 @@ _GRID16_SPAWNS = (
     ('mbot3', -3.50, 3.00, 0.0),
 )
 
+# MapLoop1 (สร้างด้วย scripts/generate_maze_world.py --seed 12): โหนดแรกอยู่ที่ (-1.8, -0.2)
+# เส้นนำเข้าวิ่งไป +x หุ่นเรียงห่างกัน 0.25 ม. ตัวแรกอยู่ก่อนโหนด 0.25 ม. แบบ Map1
+_LOOP1_SPAWNS = (
+    ('mbot1', -2.05, -0.20, 0.0),
+    ('mbot2', -2.30, -0.20, 0.0),
+    ('mbot3', -2.55, -0.20, 0.0),
+    ('mbot4', -2.80, -0.20, 0.0),
+    ('mbot5', -3.05, -0.20, 0.0),
+)
+
 PROFILES = {
     'mbot2_seed7_maze': {'spawns': _SEED7_SPAWNS, 'junction_match_radius': 0.25},
     'Map1': {'spawns': _MAP1_SPAWNS, 'junction_match_radius': 0.2},
     'Map1_Walled': {'spawns': _GRID16_SPAWNS, 'junction_match_radius': 0.2},
     'Map2': {'spawns': _GRID16_SPAWNS, 'junction_match_radius': 0.2},
+    'MapLoop1': {'spawns': _LOOP1_SPAWNS, 'junction_match_radius': 0.2},
 }
 
 

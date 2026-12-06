@@ -1,5 +1,6 @@
 import os
 import sys
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -30,3 +31,28 @@ def test_map_spawns_on_start_plate():
 def test_bad_world_rejected(bad):
     with pytest.raises(ValueError):
         world_profiles.resolve(WORLDS, bad)
+
+
+def _visual_pose(sdf_path, name):
+    root = ET.parse(sdf_path).getroot()
+    visual = next(v for v in root.iter('visual') if v.get('name') == name)
+    return tuple(float(t) for t in visual.find('pose').text.split())
+
+
+def test_maploop1_spawns_on_lead_in():
+    world = world_profiles.resolve(WORLDS, 'MapLoop1')
+    assert world['gz_name'] == 'MapLoop1'
+    assert world['junction_match_radius'] == 0.2
+    lead_x, lead_y = _visual_pose(world['file'], 'start_lead_in')[:2]
+    node_x = lead_x + 0.44  # the lead-in ends on the first maze node
+    xs = []
+    for _, x, y, yaw in world['spawns']:
+        assert y == pytest.approx(lead_y) and yaw == 0.0
+        assert abs(x) <= 4.0 and abs(y) <= 4.0  # on the 8 m ground plane
+        xs.append(x)
+    # mbot1 in front, 0.25 m apart, first one 0.25 m before the node (as Map1)
+    assert xs == pytest.approx([node_x - 0.25 * k for k in range(1, 6)])
+    # robots 1-3 start with the front RGB sensor (8.5 cm ahead) over the lead-in line;
+    # robots 4-5 wait behind the start box, as on Map1, and drive forward to find it
+    for x in xs[:3]:
+        assert lead_x - 0.46 <= x + 0.085 <= node_x
