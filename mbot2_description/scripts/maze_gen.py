@@ -159,6 +159,34 @@ def generate(seed, size=10, loops=7):
                 start=start, goal=goal, seed=seed)
 
 
+def loop_quadrants(maze):
+    """ส่วนของแผนที่ (เครื่องหมาย x, y ของกึ่งกลาง edge) ที่มีเส้นซึ่งทำให้เกิดวง.
+
+    edge ที่กึ่งกลางอยู่บนแกนกลางพอดีไม่นับเข้าส่วนใด
+    """
+    found = set()
+    for edge in maze.loop_edges:
+        (ax, ay), (bx, by) = (cell_xy(maze, c) for c in edge)
+        mx, my = round((ax + bx) / 2, 6), round((ay + by) / 2, 6)
+        if mx and my:
+            found.add((1 if mx > 0 else -1, 1 if my > 0 else -1))
+    return found
+
+
+def meets_criteria(maze, min_path):
+    """ทางจากเริ่มถึงเป้าหมายยาวพอ และมีวงกระจายครบทั้ง 4 ส่วนของแผนที่."""
+    return (shortest_path_len(maze, maze.start, maze.goal) >= min_path
+            and len(loop_quadrants(maze)) == 4)
+
+
+def pick_seed(size=10, loops=7, min_path=22, first=1, last=500):
+    """seed แรกในช่วง [first, last] ที่ผ่าน ``meets_criteria``."""
+    for seed in range(first, last + 1):
+        if meets_criteria(generate(seed, size, loops), min_path):
+            return seed
+    raise ValueError(f'no seed in {first}..{last} meets the criteria')
+
+
 # ---------------------------------------------------------------- แปลงเป็นไฟล์
 SPACING = 0.4         # ระยะระหว่างจุดตัดของเส้น (ม.) เท่ากับ Map1
 LINE_WIDTH = 0.025

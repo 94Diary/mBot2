@@ -16,13 +16,23 @@ import maze_gen  # noqa: E402
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--seed', type=int, required=True)
+    parser.add_argument('--seed', type=int)
     parser.add_argument('--size', type=int, default=10)
     parser.add_argument('--loops', type=int, default=7)
-    parser.add_argument('--name', required=True, help='ชื่อไฟล์และชื่อ <world name>')
+    parser.add_argument('--name', help='ชื่อไฟล์และชื่อ <world name>')
     parser.add_argument('--out', default='.', help='โฟลเดอร์ที่จะเขียนไฟล์')
     parser.add_argument('--no-walls', action='store_true', help='ไม่วางกำแพงทางตัน')
+    parser.add_argument('--pick', action='store_true',
+                        help='หา seed แรกที่ทางเริ่ม→เป้าหมายยาวพอและมีวงครบ 4 ส่วน แล้วจบ')
+    parser.add_argument('--min-path', type=int, default=22,
+                        help='ความยาวทางสั้นสุดขั้นต่ำ (จำนวนชิ้นเส้น) สำหรับ --pick')
     args = parser.parse_args(argv)
+    if args.pick:
+        seed = maze_gen.pick_seed(args.size, args.loops, args.min_path)
+        print(f'picked seed {seed}')
+        return 0
+    if args.seed is None or not args.name:
+        parser.error('--seed and --name are required unless --pick is given')
 
     maze = maze_gen.generate(args.seed, args.size, args.loops)
     sdf_path = os.path.join(args.out, f'{args.name}.sdf')
