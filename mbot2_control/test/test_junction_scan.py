@@ -1129,6 +1129,31 @@ class BlackJunctionScanTest(unittest.TestCase):
         self.assertNotEqual(maze_solver.REVERSING, self.node.state)
         self.assertFalse(any(c.linear.x < -0.01 for c in self.robot.sent))
 
+    def test_wall_in_short_stub_turns_in_place_and_follows_back(self):
+        # MapLoop1 (-1.4, -0.6): one-cell arm, wall 40 cm from the junction.
+        # A timed reverse put the robot past the crossing line, off the floor
+        # line, and its line search gave up. Turning in place keeps it on the
+        # arm, so it simply follows the arm back to the junction.
+        stub = [(-1.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 0.4)]
+        self.node._update_pose(0.0, 0.05, math.pi / 2)
+        states = []
+
+        def watch():
+            node = self.node
+            x, y, yaw = node.pose
+            facing_wall = abs(maze_solver.angle_difference(yaw, math.pi / 2)) < 0.3
+            node.ultrasonic.distance_m = 0.415 - (y + 0.05) if facing_wall else None
+            states.append((node.state, node.turn_kind))
+            # Done once the RGB row is back over the crossing line.
+            return (node.state != maze_solver.TURNING
+                    and y + 0.085 * math.sin(yaw) < 0.0)
+        self.drive(stub, until=watch, max_ticks=300)
+        self.assertIn((maze_solver.TURNING, 'UTURN'), states)
+        self.assertNotIn(maze_solver.REVERSING, [s for s, _ in states])
+        self.assertNotIn(maze_solver.LINE_LOST, [s for s, _ in states])
+        self.assertFalse(any(c.linear.x < -0.01 for c in self.robot.sent))
+        self.assertLess(abs(self.node.pose[0]), 0.03)  # came back along the arm
+
     def test_turn_back_while_centring_cancels_the_fresh_choice(self):
         self.use_team()
         self.robot = FloorHarness(self.node, [(-1.0, 0.0, 1.0, 0.0)], self.clock)

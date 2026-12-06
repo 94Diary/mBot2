@@ -513,12 +513,11 @@ class ControlLoopMixin:
                 world = self._world_pose()
                 self._report_node('DEAD_END', world[:2], world[2])
                 self._trail_event('BLOCKED_BRANCH')
-                if self.team_enabled and not self.head_on_hiding and self._peer_behind_close():
-                    # A teammate right behind: turn on the spot, never back into it.
-                    self._start_turn(math.pi, RETURNING, 'UTURN')
-                else:
-                    self._change_state(REVERSING)
-                self.get_logger().warning('เจอกำแพง: ถอยสั้น หมุนกลับ แล้วตามเส้นย้อน')
+                # Turn on the spot, never back away: the robot has no rear
+                # sensor, and a timed reverse in a short arm can carry it
+                # past the junction it came from, off every line.
+                self._start_turn(math.pi, RETURNING, 'UTURN')
+                self.get_logger().warning('เจอกำแพง: หมุนกลับตัวอยู่กับที่ แล้วตามเส้นย้อน')
                 self.cmd_pub.publish(cmd)
                 return
 
