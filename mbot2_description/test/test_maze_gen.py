@@ -93,18 +93,21 @@ def test_sdf_lines_match_edges():
 def test_each_line_spans_its_edge():
     m = maze_gen.generate(seed=3)
     root = ET.fromstring(to_sdf(m, 'X'))
-    centres = set()
+    boxes = {}
     for v in root.iter('visual'):
         if v.get('name').startswith('ln'):
             x, y = (float(t) for t in v.find('pose').text.split()[:2])
             sx, sy, _ = (float(t) for t in v.find('geometry/box/size').text.split())
-            assert sorted((sx, sy)) == pytest.approx([0.025, 0.425])
-            centres.add((round(x, 3), round(y, 3)))
-    expected = set()
+            boxes[(round(x, 3), round(y, 3))] = (sx, sy)
+    expected = {}
     for edge in m.edges:
         (ax, ay), (bx, by) = (cell_xy(m, c) for c in edge)
-        expected.add((round((ax + bx) / 2, 3), round((ay + by) / 2, 3)))
-    assert centres == expected
+        horizontal = ay == by  # box runs along the edge
+        expected[(round((ax + bx) / 2, 3), round((ay + by) / 2, 3))] = (
+            (0.425, 0.025) if horizontal else (0.025, 0.425))
+    assert boxes.keys() == expected.keys()
+    for centre, size in expected.items():
+        assert boxes[centre] == pytest.approx(size)
 
 
 def test_start_and_goal_plates():
@@ -116,6 +119,12 @@ def test_start_and_goal_plates():
     assert pose_of(root, 'goal_plate')[:2] == pytest.approx((gx + 0.55, gy))
     assert pose_of(root, 'start_lead_in')[:2] == pytest.approx((sx - 0.44, sy))
     assert pose_of(root, 'goal_parking_line')[:2] == pytest.approx((gx + 0.44, gy))
+    # the lead-in and parking line reach past their node, so no gap at the join
+    sizes = {v.get('name'): float(v.find('geometry/box/size').text.split()[0])
+             for v in root.iter('visual')
+             if v.get('name') in ('start_lead_in', 'goal_parking_line')}
+    assert pose_of(root, 'start_lead_in')[0] + sizes['start_lead_in'] / 2 >= sx
+    assert pose_of(root, 'goal_parking_line')[0] - sizes['goal_parking_line'] / 2 <= gx
 
 
 def test_one_wall_per_dead_end():
@@ -136,8 +145,12 @@ def test_wall_sits_past_the_dead_end():
         cx, cy = cell_xy(m, cell)
         ox, oy = cell_xy(m, other)
         ux, uy = (cx - ox) / 0.4, (cy - oy) / 0.4  # away from the arm
-        x, y, z = (float(t) for t in walls[f'wall_de_{k}_col'].find('pose').text.split()[:3])
+        wall = walls[f'wall_de_{k}_col']
+        x, y, z = (float(t) for t in wall.find('pose').text.split()[:3])
         assert (x, y, z) == pytest.approx((cx + 0.015 * ux, cy + 0.015 * uy, 0.075))
+        wx, wy, wz = (float(t) for t in wall.find('geometry/box/size').text.split())
+        # thin along the arm, wide across it (blocks the line end)
+        assert (wx, wy, wz) == pytest.approx((0.03, 0.22, 0.15) if ux else (0.22, 0.03, 0.15))
 
 
 def test_walls_can_be_left_out():
