@@ -13,6 +13,19 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-06-fast-swarm-loop-maze-design.md` (ช่วง 1)
 
+## ผลการทำ (2026-12-06)
+
+ทำครบทุก Task แล้ว commit `165efcc`, `2c1e5e6`, `1bfe6c0`, `8eb5cda`, `d3a774e`, `a06c9ca` ที่ต่างจากแผน:
+- หัวไฟล์ SDF ใช้รูป `seed=12 size=10 loops=7 walls=yes` แทน `--seed ...` เพราะ XML ห้ามมี `--` ใน comment
+- Task 4 Step 3 ใช้หุ่น 3 ตัวแทน 1 ตัว เพราะหุ่นตัวเดียวค้างตั้งแต่วินาทีที่ 69 จึงเทียบค่าฟิสิกส์ไม่ได้
+  ผลคือ**คง `max_step_size = 0.001`** (รายละเอียดใน `mbot2_control/MULTI_ROBOT.md`)
+- รอบวัดผลแรกมี Gazebo จากรอบก่อนค้างรันซ้อนอยู่ ผลรอบนั้นทิ้งแล้วรันใหม่
+- ตัวตรวจอิสระขอให้เพิ่ม: ตรรกะสรุปผลย้ายไปที่ `scripts/team_stats.py` (มีเทสต์), `record_team.py OUT.jsonl ROBOT_COUNT`,
+  ตัวชี้วัด "หุ่นว่างเกิน 10 วินาที", เทสต์ทิศของเส้น/กำแพง และระยะเส้นนำเข้า
+- จุดวางหุ่นของ MapLoop1 commit แยก (`a06c9ca`) เฉพาะส่วนของ MapLoop1 ส่วนงานเก่าที่ยังไม่ commit
+  ใน `world_profiles.py` ยังอยู่ใน working tree
+- `toRealbot.md`, `CLAUDE.md`, `MULTI_ROBOT.md` แก้แล้วแต่ยังไม่ commit เพราะมีงานเก่าปนอยู่
+
 ## Global Constraints
 
 - ช่องกริด 0.4 ม., เส้นกว้าง 0.025 ม., ชิ้นเส้นยาว 0.425 ม. (เหมือน Map1)
