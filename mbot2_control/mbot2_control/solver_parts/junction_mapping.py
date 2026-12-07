@@ -67,6 +67,7 @@ class JunctionMappingMixin:
         if self.state == CENTERING and self.scan_pending:
             # The other arm may pass under its sensor a frame later.
             self.scan_sides |= sides
+            self._count_hit_frames(sides)
             return
         hiding = self.escape is not None and self.escape['hiding']
         if (self.pose is None or hiding
@@ -76,7 +77,15 @@ class JunctionMappingMixin:
         if self.outer_hit_position is None:
             self.outer_hit_position = self._sensor_position()
             self.outer_hit_world = self._world_sensor_position()
+            self.hit_frames = {'left': [0, 0], 'right': [0, 0]}
         self.outer_hit_sides |= sides
+        self._count_hit_frames(sides)
+
+    def _count_hit_frames(self, sides):
+        """Tally drive-over evidence: strong with both inner sensors on black."""
+        both_inner = self.sensors.black[1] and self.sensors.black[2]
+        for side in sides:
+            self.hit_frames[side][0 if both_inner else 1] += 1
 
     def _begin_black_junction(self):
         """Bring the wheel axle onto the hit point; the sweep pivots there."""
@@ -216,6 +225,7 @@ class JunctionMappingMixin:
         self._change_state(CENTERING)
 
     def _start_junction_scan(self):
+        self.driveover_guess = None
         self.scan_pending = False
         self.center_on_axle = False
         self.scan_pivot = self._axle_point(self.pose)
@@ -254,6 +264,15 @@ class JunctionMappingMixin:
             self.get_logger().info(f"ใช้ข้อมูลทีมที่ J{known['id']}: ไม่ต้องหมุนสแกน")
             self._finish_junction_scan()
             return
+        if not self.scan_from_line_end:
+            # Shadow mode: what a drive-over would decide without this sweep.
+            guess = set(self.scan_sides)
+            if self.scan_hits['straight']:
+                guess.add('straight')
+            self.driveover_guess = {
+                'guess': guess,
+                'frames': {side: list(counts) for side, counts in self.hit_frames.items()},
+            }
         self._change_state(JUNCTION_SCAN)
 
     def _scan_junction(self, cmd):
@@ -270,6 +289,25 @@ class JunctionMappingMixin:
         else:
             cmd.angular.z = (ROTATE_SPEED if self.scan_phases[0] == 'left'
                              else -ROTATE_SPEED)
+
+    def _log_driveover(self, scanned):
+        """Compare the drive-over guess with what the sweep found (shadow mode)."""
+        guess = self.driveover_guess
+        self.driveover_guess = None
+        self.last_driveover = {**guess, 'scan': scanned,
+                               'agree': guess['guess'] == scanned}
+        letters = {'left': 'L', 'straight': 'S', 'right': 'R'}
+
+        def code(names):
+            return ''.join(letters[n] for n in ('left', 'straight', 'right')
+                           if n in names) or '-'
+        frames = guess['frames']
+        # One parseable line per sweep; strong/weak counts per side.
+        self.get_logger().info(
+            f"DRIVEOVER guess={code(guess['guess'])} scan={code(scanned)} "
+            f"agree={int(self.last_driveover['agree'])} "
+            f"L={frames['left'][0]}/{frames['left'][1]} "
+            f"R={frames['right'][0]}/{frames['right'][1]}")
 
     def _bin_scan_angle(self, theta):
         """File an exit angle; the way in (about 180 deg) fits no window."""
@@ -297,6 +335,8 @@ class JunctionMappingMixin:
     def _finish_junction_scan(self):
         exits = {name: sum(angles) / len(angles)
                  for name, angles in self.scan_hits.items() if angles}
+        if self.driveover_guess is not None:
+            self._log_driveover(set(exits))
         h0 = self.scan_heading
         world_h0 = h0 + angle_difference(self._world_pose()[2], self.pose[2])
         labels = {'left': 'ซ้าย', 'straight': 'ตรง', 'right': 'ขวา'}

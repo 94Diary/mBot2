@@ -255,6 +255,14 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.outer_hit_world = None
         self.outer_hit_sides = set()  # 'left' (sensor 1) / 'right' (sensor 4)
         self.scan_sides = set()
+        # Drive-over evidence per side, from the first outer hit until the
+        # wheels reach the hit point: sensor updates (any of the four camera
+        # callbacks, so up to four per frame) with the outer sensor and
+        # both inner sensors on black ('strong') or only the outer and the
+        # inner one on its side ('weak', e.g. drifted onto the line edge).
+        self.hit_frames = {'left': [0, 0], 'right': [0, 0]}
+        self.driveover_guess = None  # what a drive-over would decide, pre-scan
+        self.last_driveover = None  # guess vs. scan, for the log and tests
         self.scan_from_line_end = False
         self.scan_hit_world = None
         self.trigger_resume_distance = 0.0

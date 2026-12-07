@@ -692,6 +692,43 @@ class BlackJunctionScanTest(unittest.TestCase):
                    until=lambda: self.node.state == maze_solver.JUNCTION_PAUSE)
         self.assertGreater(self.scan_rotation, 1.0)
 
+    # Phase 3 shadow mode: what a drive-over would decide, next to the sweep.
+
+    def test_driveover_guess_matches_scan_at_t_junction(self):
+        self.drive([INBOUND, STRAIGHT, LEFT], until=lambda: bool(self.node.junctions))
+        record = self.node.last_driveover
+        self.assertEqual({'left', 'straight'}, record['guess'])
+        self.assertEqual({'left', 'straight'}, record['scan'])
+        self.assertTrue(record['agree'])
+        self.assertGreater(record['frames']['left'][0], 0)  # strong evidence
+        self.assertEqual([0, 0], record['frames']['right'])
+
+    def test_driveover_guess_matches_scan_at_l_corner(self):
+        self.drive([INBOUND, LEFT], until=self.back_on_line_after(y_min=0.2))
+        record = self.node.last_driveover
+        self.assertEqual({'left'}, record['guess'])
+        self.assertTrue(record['agree'])
+
+    def test_driveover_guess_is_fooled_by_a_speck(self):
+        # Known limit: one frame cannot tell a speck from an arm. The sweep
+        # still decides; the record shows the disagreement for measuring.
+        speck = (0.5, 0.025, 0.5, 0.035)
+        self.drive([INBOUND, STRAIGHT, speck], until=self.back_on_line_after(x_min=0.75))
+        record = self.node.last_driveover
+        self.assertEqual({'left', 'straight'}, record['guess'])
+        self.assertEqual({'straight'}, record['scan'])
+        self.assertFalse(record['agree'])
+
+    def test_no_driveover_record_without_a_sweep(self):
+        self.use_team()
+        self.team_node('CORNER', math.pi, math.pi / 2)
+        self.drive([INBOUND, LEFT], until=self.back_on_line_after(y_min=0.2))
+        self.assertIsNone(self.node.last_driveover)
+
+    def test_no_driveover_record_at_a_line_end(self):
+        self.drive([INBOUND], until=lambda: self.node.state == maze_solver.RETURNING)
+        self.assertIsNone(self.node.last_driveover)
+
     def test_known_node_needs_the_robot_at_the_node(self):
         self.use_team()
         self.team_node('CORNER', math.pi, math.pi / 2)
