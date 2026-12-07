@@ -799,6 +799,22 @@ class BlackJunctionScanTest(unittest.TestCase):
         self.align_on_narrow_line(heading_hint=None)
         self.assertEqual(maze_solver.ALIGN_LINE, self.node.state)
 
+    def follow_speed(self, black):
+        from geometry_msgs.msg import Twist
+        self.node._change_state(maze_solver.FOLLOW)
+        self.node.sensors.black = list(black)
+        cmd = Twist()
+        self.node._follow_line(cmd, maze_solver.FORWARD_SPEED)
+        return cmd.linear.x
+
+    def test_one_inner_sensor_on_line_keeps_a_brisk_speed(self):
+        self.assertAlmostEqual(maze_solver.FORWARD_SPEED,
+                               self.follow_speed([False, True, True, False]))
+        for black in ([False, True, False, False], [False, False, True, False]):
+            self.assertAlmostEqual(0.35, self.follow_speed(black))
+        for black in ([True, True, False, False], [False, False, True, True]):
+            self.assertAlmostEqual(0.18, self.follow_speed(black))  # near the edge
+
     def test_align_off_heading_needs_both_inner_sensors(self):
         self.align_on_narrow_line(heading_hint=0.6)
         self.assertEqual(maze_solver.ALIGN_LINE, self.node.state)

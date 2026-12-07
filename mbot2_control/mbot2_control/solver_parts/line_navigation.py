@@ -14,6 +14,7 @@ from .config import (
     TURN_GAIN,
     MAX_TURN,
     LINE_CORRECTION_SPEED,
+    OFF_CENTRE_SPEED,
     LINE_CORRECTION_GAIN,
     LINE_CORRECTION_MAX_TURN,
     ALIGN_MAX_TURN,
@@ -375,7 +376,13 @@ class LineNavigationMixin:
             cmd.angular.z = self._line_follow_turn()
         else:
             # On a 5 cm line, 0.5 m/s with a shallow turn loses the line.
-            cmd.linear.x = min(speed, LINE_CORRECTION_SPEED)
+            # One inner sensor on black and no outer sensor is only a few
+            # millimetres off centre: in Gazebo that is the most common
+            # reading on a 2.5 cm line, so do not crawl there.
+            off_centre = ((self.sensors.black[1] != self.sensors.black[2])
+                          and not (self.sensors.black[0] or self.sensors.black[3]))
+            cmd.linear.x = min(speed, OFF_CENTRE_SPEED if off_centre
+                               else LINE_CORRECTION_SPEED)
             turn = LINE_CORRECTION_GAIN * self._line_error()
             cmd.angular.z = max(-LINE_CORRECTION_MAX_TURN,
                                 min(LINE_CORRECTION_MAX_TURN, turn))

@@ -28,6 +28,7 @@ GOAL_PARK_ENTRY_M = 0.15  # drive at least this far in before a missing line mea
 TURN_GAIN = 0.5
 MAX_TURN = 0.5
 LINE_CORRECTION_SPEED = 0.18
+OFF_CENTRE_SPEED = 0.35  # one inner sensor on the line, no outer: barely off centre
 LINE_CORRECTION_GAIN = 0.65
 LINE_CORRECTION_MAX_TURN = 1.2
 ROTATE_SPEED = 1.2  # ~7 deg per 10 Hz tick: still lands inside the ±4 deg turn window
