@@ -72,6 +72,16 @@ class BranchRoutesMixin:
                 if (task not in reserved and self._is_task(target, key, robot, now)
                         and not self._avoided(robot, *task, now)):
                     targets[task] = branch
+        # No regular work left and no goal yet: rather than wait forever, try
+        # the arms whose far end the map does not know.
+        fallback = not targets and self.goal is None
+        if fallback:
+            for target in self.junctions.values():
+                for key, branch in target['branches'].items():
+                    task = (target['id'], key)
+                    if (task not in reserved and self._is_fallback_task(target, key, robot, now)
+                            and not self._avoided(robot, *task, now)):
+                        targets[task] = branch
 
         for option, key in choices:
             branch = node['branches'][key]
@@ -103,6 +113,8 @@ class BranchRoutesMixin:
                 if task[0] not in distances:
                     continue
                 reason = 'TOWARD_ASSIGNED' if task == assigned_key else 'TOWARD_UNEXPLORED'
+                if fallback:
+                    reason = 'TOWARD_UNKNOWN_END'
                 score = (task == assigned_key, 0, -first_leg - distances[task[0]],
                          not target_branch['visited_by'])
                 yield score, option, key, reason, task

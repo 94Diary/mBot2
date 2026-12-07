@@ -62,6 +62,26 @@ class MapAssignmentsMixin:
                 and (not branch.get('arrived_by') or branch.get('observed_exit')) and not busy
                 and branch.get('hidden_by') is None)
 
+    def _is_fallback_task(self, node, key, robot, now):
+        """Tell whether an arm with an unknown far end is worth driving anyway."""
+        # Fallback work for when no regular task is left before the goal is
+        # found: an arm someone arrived by without a recorded link, or a
+        # corner's open arm. The map does not know where it leads, so the
+        # goal may lie beyond it. A robot that drove it already would map it
+        # the same way again, so only another robot takes it.
+        branch = node['branches'].get(key)
+        if node['kind'] not in ('JUNCTION', 'CORNER') or branch is None:
+            return False
+        owner = branch['owner']
+        if (branch['status'] == 'BLOCKED' or branch.get('leads_to') is not None
+                or branch.get('hidden_by') is not None
+                or (owner not in (None, robot) and self._live(owner, now))
+                or robot in branch['visited_by']
+                or self._is_task(node, key, robot, now)):
+            return False
+        return not any(other != robot and trail == (node['id'], key) and self._live(other, now)
+                       for other, trail in self.trails.items())
+
     def _busy(self, robot):
         """Tell whether a robot is out exploring a new branch it took."""
         trail = self.trails.get(robot)

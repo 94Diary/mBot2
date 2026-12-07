@@ -201,6 +201,7 @@ class LineNavigationMixin:
                   'TOWARD_ASSIGNED': 'ไปหางานที่ทีมจองให้',
                   'TOWARD_WAITING_JUNCTION': 'ไปยังแยกที่สำรวจแล้วเพื่อรอรับงาน',
                   'TAKE_QUEUED_TASK': 'รับงานต่อจากหุ่นที่รออยู่ด้านหลัง',
+                  'TOWARD_UNKNOWN_END': 'ไปที่กิ่งที่แผนที่ยังไม่รู้ปลายทาง',
                   }.get(choice.get('reason'), 'ทีมเลือกทาง')
         exit_cardinal = choice.get('exit_cardinal')
         compass = ''

@@ -387,6 +387,79 @@ class TeamFrontierTest(unittest.TestCase):
         self.assertEqual(EAST, second['direction'])
         self.assertEqual('TOWARD_UNEXPLORED', second['reason'])
 
+    # Phase 2: fallback work on arms with an unknown far end ---------------
+
+    def lost_link_map(self):
+        # START - J2 - J4; mbot2 once arrived at J4 from the south, but the
+        # link was never recorded, so J4's south arm leads nowhere known.
+        start = self.node(-1, 0, 'START')
+        j2, j4 = self.node(0, 0), self.node(1, 0)
+        self.join(start, EAST, j2, WEST)
+        self.join(j2, EAST, j4, WEST)
+        lost = self.arm(j4, SOUTH, visited=['mbot2'])
+        lost['arrived_by'] = ['mbot2']
+        return j2, j4, lost
+
+    def test_lost_link_arm_is_fallback_work(self):
+        j2, j4, _ = self.lost_link_map()
+        result = self.ask('mbot1', j2, 0.0, [WEST, EAST])
+        self.assertEqual('TOWARD_UNKNOWN_END', result['reason'])
+        self.assertEqual(EAST, result['direction'])
+        # The arm the robot is heading for is reserved, not handed out twice.
+        self.assertEqual((j4['id'], SOUTH), self.ledger.frontier_claims['mbot1'])
+
+    def test_lost_link_arm_seen_from_its_junction_is_regular_work(self):
+        # Standing at J4 and seeing the exit makes it an observed exit.
+        _, j4, lost = self.lost_link_map()
+        result = self.ask('mbot1', j4, 0.0, [SOUTH])
+        self.assertEqual('UNEXPLORED_BRANCH', result['reason'])
+        self.assertEqual(SOUTH, result['direction'])
+        self.assertEqual('mbot1', lost['owner'])
+
+    def test_corner_open_arm_is_fallback_work(self):
+        j2, corner = self.node(0, 0), self.node(1, 0, 'CORNER')
+        self.join(j2, EAST, corner, WEST)
+        self.arm(corner, NORTH)
+        result = self.ask('mbot1', j2, math.pi / 2, [EAST])
+        self.assertEqual('TOWARD_UNKNOWN_END', result['reason'])
+        self.assertEqual(EAST, result['direction'])
+
+    def test_fallback_skips_arm_a_live_robot_is_on(self):
+        j2, j4, _ = self.lost_link_map()
+        self.ledger.trails['mbot2'] = (j4['id'], SOUTH)
+        result = self.ask('mbot1', j2, 0.0, [WEST, EAST])
+        self.assertEqual('WAIT_FOR_FRONTIER', result['reason'])
+
+    def test_fallback_not_retried_by_a_robot_that_drove_it(self):
+        # The same robot driving the arm again would map it the same way.
+        j2, _, lost = self.lost_link_map()
+        lost['visited_by'].append('mbot1')
+        self.assertEqual('WAIT_FOR_FRONTIER',
+                         self.ask('mbot1', j2, 0.0, [WEST, EAST])['reason'])
+
+    def test_regular_task_beats_fallback(self):
+        j2, _, _ = self.lost_link_map()
+        self.arm(j2, NORTH)
+        result = self.ask('mbot1', j2, 0.0, [WEST, EAST, NORTH])
+        self.assertNotEqual('TOWARD_UNKNOWN_END', result['reason'])
+        self.assertEqual(NORTH, result['direction'])
+
+    def test_no_fallback_after_goal(self):
+        j2, _, _ = self.lost_link_map()
+        self.ledger.goal = {'robot': 'mbot2', 'x': 5.0, 'y': 5.0}
+        result = self.ask('mbot1', j2, 0.0, [WEST, EAST])
+        self.assertIsNone(result['choice'])
+        self.assertNotEqual('TOWARD_UNKNOWN_END', result['reason'])
+
+    def test_blocked_or_hidden_arm_is_not_fallback(self):
+        for field, value in (('status', 'BLOCKED'), ('hidden_by', 'mbot2')):
+            with self.subTest(field=field):
+                self.setUp()
+                j2, _, lost = self.lost_link_map()
+                lost[field] = value
+                self.assertNotEqual('TOWARD_UNKNOWN_END',
+                                    self.ask('mbot1', j2, 0.0, [WEST, EAST])['reason'])
+
 
 if __name__ == '__main__':
     unittest.main()
