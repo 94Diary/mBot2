@@ -3,6 +3,7 @@
 import heapq
 import math
 from .config import (
+    leg_length,
     PEER_TIMEOUT_SECONDS,
 )
 
@@ -19,7 +20,7 @@ class EncountersMixin:
         if trail is None or pose is None or trail[0] not in self.junctions:
             return None
         start, came_by = self.junctions[trail[0]], trail[1]
-        best = {start['id']: math.hypot(pose['x'] - start['x'], pose['y'] - start['y'])}
+        best = {start['id']: leg_length(pose['x'], start['x'], pose['y'], start['y'])}
         came_from = {start['id']: (None, came_by)}
         queue = [(best[start['id']], start['id'])]
         while queue:
@@ -52,7 +53,7 @@ class EncountersMixin:
                 nxt = self.junctions.get(link['node'])
                 if nxt is None:
                     continue
-                step = cost + math.hypot(nxt['x'] - node['x'], nxt['y'] - node['y'])
+                step = cost + leg_length(nxt['x'], node['x'], nxt['y'], node['y'])
                 if step < best.get(nxt['id'], math.inf):
                     best[nxt['id']] = step
                     came_from[nxt['id']] = ((node_id, key), link['enter_dir'])

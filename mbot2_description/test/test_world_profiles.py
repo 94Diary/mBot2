@@ -56,3 +56,18 @@ def test_maploop1_spawns_on_lead_in():
     # robots 4-5 wait behind the start box, as on Map1, and drive forward to find it
     for x in xs[:3]:
         assert lead_x - 0.46 <= x + 0.085 <= node_x
+
+
+def test_up_to_five_robots_per_map():
+    for name in ('Map1', 'Map1_Walled', 'Map2', 'mbot2_seed7_maze', 'MapLoop1'):
+        world = world_profiles.resolve(WORLDS, name)
+        spawns = world_profiles.spawns_for(world, '5')
+        assert [s[0] for s in spawns] == ['mbot1', 'mbot2', 'mbot3', 'mbot4', 'mbot5']
+        assert world_profiles.spawns_for(world, 2) == world['spawns'][:2]
+
+
+@pytest.mark.parametrize('bad', ['0', '6', 'three', None])
+def test_bad_robot_count_rejected(bad):
+    world = world_profiles.resolve(WORLDS, 'Map1')
+    with pytest.raises(ValueError):
+        world_profiles.spawns_for(world, bad)

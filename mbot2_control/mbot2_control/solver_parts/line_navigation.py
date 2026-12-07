@@ -14,7 +14,6 @@ from .config import (
     TURN_GAIN,
     MAX_TURN,
     LINE_CORRECTION_SPEED,
-    OFF_CENTRE_SPEED,
     LINE_CORRECTION_GAIN,
     LINE_CORRECTION_MAX_TURN,
     ALIGN_MAX_TURN,
@@ -201,6 +200,7 @@ class LineNavigationMixin:
                   'ASSIGNED_BRANCH': 'สำรวจกิ่งที่ทีมจองให้',
                   'TOWARD_ASSIGNED': 'ไปหางานที่ทีมจองให้',
                   'TOWARD_WAITING_JUNCTION': 'ไปยังแยกที่สำรวจแล้วเพื่อรอรับงาน',
+                  'TOWARD_STANDBY': 'ไปรอข้างแยกที่ยังมีกิ่งค้างที่ใกล้ที่สุด',
                   'TAKE_QUEUED_TASK': 'รับงานต่อจากหุ่นที่รออยู่ด้านหลัง',
                   'TOWARD_UNKNOWN_END': 'ไปที่กิ่งที่แผนที่ยังไม่รู้ปลายทาง',
                   }.get(choice.get('reason'), 'ทีมเลือกทาง')
@@ -336,6 +336,9 @@ class LineNavigationMixin:
         self.turn_target = self.pose[2] + angle
         self.turn_after = after
         self.turn_kind = kind
+        # Every junction sets the escape distance before it turns; a turn
+        # back mid-corridor starts outside it and must not re-arm it.
+        self.turn_at_junction = self.distance_total < self.trigger_resume_distance
         self._change_state(TURNING)
 
     def _follow_line(self, cmd, speed):
@@ -361,7 +364,6 @@ class LineNavigationMixin:
                 and (self.sensors.black[0] or self.sensors.black[3])):
             # Outer-only is a line edge, not a centered path to drive along.
             self.line_search_after = self.state
-            self.align_heading = None  # drifted at some angle: no known heading
             self.align_last_black_at = time.monotonic()
             self.inner_confirm_ticks = 0
             self.align_last_side = 1 if self.sensors.black[0] else -1
@@ -376,13 +378,10 @@ class LineNavigationMixin:
             cmd.angular.z = self._line_follow_turn()
         else:
             # On a 5 cm line, 0.5 m/s with a shallow turn loses the line.
-            # One inner sensor on black and no outer sensor is only a few
-            # millimetres off centre: in Gazebo that is the most common
-            # reading on a 2.5 cm line, so do not crawl there.
-            off_centre = ((self.sensors.black[1] != self.sensors.black[2])
-                          and not (self.sensors.black[0] or self.sensors.black[3]))
-            cmd.linear.x = min(speed, OFF_CENTRE_SPEED if off_centre
-                               else LINE_CORRECTION_SPEED)
+            # Not faster with one inner sensor on black either: at 0.35 m/s
+            # the 3-robot runs lost the line and touched it with an outer
+            # sensor (false junctions) far more often than at this speed.
+            cmd.linear.x = min(speed, LINE_CORRECTION_SPEED)
             turn = LINE_CORRECTION_GAIN * self._line_error()
             cmd.angular.z = max(-LINE_CORRECTION_MAX_TURN,
                                 min(LINE_CORRECTION_MAX_TURN, turn))
@@ -405,7 +404,6 @@ class LineNavigationMixin:
 
     def _begin_line_recovery(self, after_state, anchor=None):
         self._drop_ahead_request()
-        self.align_heading = None  # a search turns the robot anywhere
         self.line_search_after = after_state
         anchor = anchor or self.last_centered_pose or self.pose
         previous = self.line_lost_anchor
@@ -418,6 +416,7 @@ class LineNavigationMixin:
         self.line_lost_anchor = anchor
         self.line_lost_phase = 'RETURN_TO_ANCHOR'
         self.line_lost_turn_direction = self.align_last_side
+        self.line_lost_forward_only = False
         self._change_state(LINE_LOST)
 
     def _reject_unseen_branch(self):
@@ -449,14 +448,19 @@ class LineNavigationMixin:
             forward_error = angle_difference(toward, self.pose[2])
             reverse_error = angle_difference(toward + math.pi, self.pose[2])
             backwards = abs(reverse_error) < abs(forward_error)
+            if backwards and self.team_enabled and self._peer_behind_close():
+                # No rear sensor: never back toward a teammate. Waiting is no
+                # answer either, since it may be waiting for us to move off
+                # its line. Turn on the spot and drive there facing forward.
+                self.line_lost_forward_only = True
+            if self.line_lost_forward_only:
+                backwards = False
             heading_error = reverse_error if backwards else forward_error
             if abs(heading_error) > 0.25:
                 cmd.angular.z = (ANCHOR_TURN_SPEED if heading_error > 0
                                  else -ANCHOR_TURN_SPEED)
                 return
             if backwards:
-                if self.team_enabled and self._peer_behind_close():
-                    return
                 cmd.linear.x = -ANCHOR_TRAVEL_SPEED
             else:
                 if self.ultrasonic.obstacle_ahead(OBSTACLE_STOP_DISTANCE_M):

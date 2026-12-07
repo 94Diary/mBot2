@@ -131,6 +131,7 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.declare_parameter('junction_choice', 'side_first')
         self.declare_parameter('team_enabled', False)
         self.declare_parameter('use_ground_truth', False)
+        self.declare_parameter('use_wheel_encoder', False)
         self.declare_parameter('world_name', 'simple_branch_maze')
         self.declare_parameter('spawn_x', 0.0)
         self.declare_parameter('spawn_y', 0.0)
@@ -171,6 +172,12 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.start_gate_open = False
         self.start_gate_since = 0.0
         self.clearance_peer = None  # {'peer', 'since'} while stopped for a teammate
+        # Turned away from a wall or a scanned dead end and not yet back at a
+        # junction: the corridor behind has no room, so never turn into it.
+        self.dead_end_behind = False
+        # Must turn round for a teammate but one is close behind: until this
+        # time the POSE asks the one behind to turn first (it may be a queue).
+        self.back_out_until = 0.0
         self.goal_reported = False
         self.ahead_request = None  # {'node', 'request_id'}: asked before arriving
         self.await_ahead_choice = False
@@ -181,6 +188,11 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.route_steps = []         # [{'node', 'exit_dir', 'heading'}, ...]
         self.route_after = FOLLOW     # state to drive in between route steps
         self.escape = None            # the YIELD order being carried out
+        # After the goal: this robot's plan from /maze_team/state goal_plans.
+        self.goal_plan = None
+        self.goal_plan_id = None      # plan_id whose route is in route_steps
+        self.goal_route_active = False
+        self.goal_turn_hold_until = 0.0
         self.escape_cleared = False
         self.team_route_order = None
         self.team_route_order_local = False
@@ -228,7 +240,11 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         if self.black_mode:
             self.sensors.on_outer_hit = self._on_outer_hit
         self.ultrasonic = UltrasonicSensor(self)
-        self.encoder = WheelEncoder(self)
+        # Nothing here reads the wheel angles yet (pose comes from odom or
+        # ground truth), and Fortress publishes joint_states every physics
+        # step: ~650 msg/s per robot, which kept each solver at ~65% CPU.
+        self.encoder = (WheelEncoder(self)
+                        if self.get_parameter('use_wheel_encoder').value else None)
 
         self.state = SEARCH
         self.state_start_time = time.monotonic()
@@ -248,6 +264,7 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.turn_target = None
         self.turn_after = None
         self.turn_kind = None
+        self.turn_at_junction = False  # re-arm the junction escape after it
         self.branch_capture_start_distance = 0.0
         self.branch_capture_heading = None
         self.branch_recovery_anchor = None
@@ -268,9 +285,6 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.driveover_guess = None  # what a drive-over would decide, pre-scan
         self.scan_stop_at_arm = False  # corner: end the sweep once past the arm
         self.last_driveover = None  # guess vs. scan, for the log and tests
-        # Heading the robot should have while squaring up on a line (the
-        # turn's target), or None when unknown (e.g. after a line search).
-        self.align_heading = None
         self.scan_from_line_end = False
         self.scan_hit_world = None
         self.trigger_resume_distance = 0.0
@@ -295,6 +309,7 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.line_lost_anchor = None
         self.line_lost_phase = None
         self.line_lost_turn_direction = 1
+        self.line_lost_forward_only = False
         self.scan_rotation = 0.0
         self.scan_last_yaw = 0.0
         self.scan_saw_black = False

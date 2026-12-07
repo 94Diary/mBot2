@@ -122,7 +122,7 @@ class JunctionMappingMixin:
             if along < -0.20 or lateral > 0.10:
                 self._drop_ahead_request()  # behind us, or no longer on our line
             return
-        if (self.pending_team_request is not None or self.returning or
+        if (self.pending_team_request is not None or
                 time.monotonic() - self.last_team_state_at > TEAM_MAP_FRESH_SECONDS):
             return
         sx, sy = self._world_sensor_position()
@@ -388,6 +388,7 @@ class JunctionMappingMixin:
             self.get_logger().warning('สแกนแล้วไม่มีทางไปต่อ: กลับรถ')
             self._start_turn(angle_difference(h0 + math.pi, self.pose[2]),
                              RETURNING, 'UTURN')
+            self.dead_end_behind = True
             return
         if len(exits) == 1:
             # A corner, or a wobble that touched the line edge: no choice here.
@@ -400,7 +401,9 @@ class JunctionMappingMixin:
                              RETURNING if self.scan_returning else FOLLOW,
                              'CORNER')
             return
-        if self.scan_returning:
+        if self.scan_returning and not self.team_enabled:
+            # Alone, the way back follows this robot's own junction list.
+            # With a team every junction is decided from the team map.
             self._ask_at_missed_junction(exits, h0, world_h0)
             return
         node = self._remember_junction(

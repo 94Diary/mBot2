@@ -37,7 +37,6 @@ from .config import (
     YIELD_LINE_END_M,
     ANCHOR_TURN_SPEED,
     INNER_CONFIRM_TICKS,
-    ALIGN_HEADING_TOLERANCE_RAD,
     SIGNAL_STALE_SECONDS,
     SEARCH_LOG_SECONDS,
     RGB_FRONT_OFFSET_M,
@@ -90,6 +89,8 @@ class ControlLoopMixin:
                                    'route_order': self.team_route_order,
                                    'returning': self.returning,
                                    'blocked_behind': self._peer_behind_close(),
+                                   'dead_end_behind': self.dead_end_behind,
+                                   'backing_out': now < self.back_out_until,
                                    'route_waiting': (self.state == JUNCTION_PAUSE
                                                      and self.no_route_logged),
                                    'waiting_for': (self.clearance_peer['peer']
@@ -154,6 +155,17 @@ class ControlLoopMixin:
                 (SEARCH, FOLLOW, APPROACH_JUNCTION,
                  CENTERING, BRANCH_CAPTURE, RETURNING,
                  REACQUIRE, ALIGN_LINE, YIELD_RESUME)):
+            self._update_dead_end_behind()
+            # The teammate just in front must turn round for someone, but we
+            # are on its tail: turn first, or it waits for us for ever.
+            backing = self._backing_out_peer_ahead()
+            if backing is not None and not self.dead_end_behind:
+                self._begin_turn_back(None)
+                if self.state == TURNING:
+                    self.get_logger().info(
+                        f'กลับตัวเปิดทางให้ {backing}: เพื่อนข้างหน้าต้องกลับตัวแต่เราขวางอยู่')
+                self.cmd_pub.publish(cmd)
+                return
             # Not while waiting at a junction: after a scan the robot faces
             # wherever the sweep stopped, not the way it will drive.
             head_on = self._head_on_peer()
@@ -195,6 +207,9 @@ class ControlLoopMixin:
                 self.cmd_pub.publish(cmd)
                 return
             self.clearance_peer = None
+
+        if self.team_enabled:
+            self._apply_goal_plan(now)
 
         if self.state == YIELD_TURN:
             error = angle_difference(self.turn_target, self.pose[2])
@@ -316,6 +331,16 @@ class ControlLoopMixin:
             error = (angle_difference(self.turn_target, self.pose[2])
                      if self.pose is not None else math.inf)
             if abs(error) <= TURN_TOLERANCE_RAD:
+                if self.turn_at_junction:
+                    # Count the junction escape from here, not from the hit:
+                    # a pivot swings base_link round the axle (a sweep adds
+                    # ~10 cm to distance_total), so the robot left already
+                    # re-armed and still squaring up. MapLoop1, 3 robots: the
+                    # outer sensor then touched its own line and 14-39 sweeps
+                    # per run found only the straight line, 13-19 cm past
+                    # the node.
+                    self.trigger_resume_distance = (
+                        self.distance_total + JUNCTION_ESCAPE_DISTANCE_M)
                 if self.turn_kind == 'UTURN':
                     self.returning = True
                     self._new_segment()
@@ -326,7 +351,6 @@ class ControlLoopMixin:
                     self.wait_for_yellow_clear = True
                     self._new_segment()
                 self.line_search_after = self.turn_after
-                self.align_heading = self.turn_target
                 if self.turn_kind == 'BRANCH':
                     self.branch_capture_heading = self.turn_target
                     self.branch_capture_start_distance = self.distance_total
@@ -519,6 +543,7 @@ class ControlLoopMixin:
                 # sensor, and a timed reverse in a short arm can carry it
                 # past the junction it came from, off every line.
                 self._start_turn(math.pi, RETURNING, 'UTURN')
+                self.dead_end_behind = True
                 self.get_logger().warning('เจอกำแพง: หมุนกลับตัวอยู่กับที่ แล้วตามเส้นย้อน')
                 self.cmd_pub.publish(cmd)
                 return
@@ -542,11 +567,10 @@ class ControlLoopMixin:
                     'เลี้ยวแล้วจับเส้นไม่ได้ กลับมาตั้งหลักและให้ทีมลองทางนี้ใหม่')
                 self._reject_unseen_branch()
             else:
-                node = self.junctions[-1]
                 target = (self.active_junction_world
                           if self.team_enabled and self.use_ground_truth
                           and self.active_junction_world is not None
-                          else node['position'])
+                          else self.junctions[-1]['position'])
                 sensor_x, sensor_y = self._sensor_position()
                 dx = target[0] - sensor_x
                 dy = target[1] - sensor_y
@@ -608,20 +632,16 @@ class ControlLoopMixin:
                 error = self._line_error()
                 if error:
                     self.align_last_side = 1 if error > 0 else -1
+                # Both inner sensors, even right after a turn: leaving on one
+                # inner sensor left the robot up to 14 deg off the line (the
+                # turn's target comes from a measured arm angle), and with 3
+                # robots loading the PC its outer sensor then touched its own
+                # line and swept a junction that is not there (MapLoop1:
+                # 15-39 such sweeps per run, 0-1 before that shortcut).
                 inner_pair = self.sensors.black[1] and self.sensors.black[2]
-                # Just after a turn: facing the way it turned, one inner
-                # sensor on the line (and no outer) is on the line; the
-                # line follower centres it while driving.
-                on_heading = (
-                    self.align_heading is not None
-                    and (self.sensors.black[1] or self.sensors.black[2])
-                    and not (self.sensors.black[0] or self.sensors.black[3])
-                    and abs(angle_difference(self.align_heading, self.pose[2]))
-                    <= ALIGN_HEADING_TOLERANCE_RAD)
                 self.inner_confirm_ticks = (
-                    self.inner_confirm_ticks + 1 if inner_pair or on_heading else 0)
+                    self.inner_confirm_ticks + 1 if inner_pair else 0)
                 if self.inner_confirm_ticks >= INNER_CONFIRM_TICKS:
-                    self.align_heading = None
                     self._change_state(self.line_search_after)
                     self.get_logger().debug(
                         f'สองตัวในอยู่บนเส้นแล้ว: black={self.sensors.black}')
@@ -668,16 +688,29 @@ class ControlLoopMixin:
                 else:
                     cmd.linear.x = SEARCH_SPEED
 
+        # With a team, the way back from a dead end is decided like the way
+        # out: from the team map at each junction met, never from this
+        # robot's own list of junctions (that list only draws its trail).
+        team_map_steers = self.team_enabled and self.black_mode
         if (self.black_mode and self.outer_hit_position is not None
                 and self.state in (FOLLOW, RETURNING, YIELD_ESCAPE)):
-            if (self.state == RETURNING and self.junctions
+            arrived = (self._arrive_with_route_step()
+                       if self.goal_route_active and self.escape is None else None)
+            if arrived == 'turn':
+                self.cmd_pub.publish(Twist())
+                return
+            if arrived == 'pass':
+                pass  # crossed a planned node straight: keep following
+            elif (self.state == RETURNING and self.junctions
+                    and not self.goal_route_active and not team_map_steers
                     and math.hypot(
                         self.outer_hit_position[0] - self.junctions[-1]['position'][0],
                         self.outer_hit_position[1] - self.junctions[-1]['position'][1])
                     <= RETURN_MARKER_RADIUS_M):
                 # The saved junction itself: RETURNING handles it from memory.
                 self.outer_hit_position = None
-            elif self.state == FOLLOW and self._arrive_with_ahead_request():
+            elif ((self.state == FOLLOW or (team_map_steers and self.state == RETURNING))
+                    and self._arrive_with_ahead_request()):
                 pass  # passed straight through: keep following this tick
             else:
                 self._begin_black_junction()
@@ -700,10 +733,12 @@ class ControlLoopMixin:
         if self.state == RETURNING:
             distance = self._distance_to_junction()
             yellow_now = self.sensors.any_yellow()
-            at_saved_junction = (distance is not None and
+            at_saved_junction = (distance is not None and not team_map_steers and
                                  ((yellow_now and distance <= RETURN_MARKER_RADIUS_M)
                                   or self._return_reached_junction()))
-            if at_saved_junction and self._at_junction(returning=True):
+            # On a planned route the outer sensors find each node instead.
+            if (at_saved_junction and not (self.black_mode and self.goal_route_active)
+                    and self._at_junction(returning=True)):
                 cmd = Twist()
             elif distance is None and yellow_now:
                 # If the outward pass missed this marker, recover a side branch
@@ -749,7 +784,8 @@ class ControlLoopMixin:
                 else:
                     self._follow_line(cmd, speed)
 
-        if self.state == FOLLOW and self.black_mode and self.team_enabled:
+        if (self.state in (FOLLOW, RETURNING) and team_map_steers
+                and not self.goal_route_active):
             self._ask_ahead()
 
         if self.state == FOLLOW:

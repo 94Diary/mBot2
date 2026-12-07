@@ -3,6 +3,8 @@
 import heapq
 import math
 from .config import (
+    leg_length,
+    ARM_FAIL_LIMIT,
     PEER_TIMEOUT_SECONDS,
     direction_key,
 )
@@ -34,7 +36,7 @@ class GoalStateMixin:
                     if node is None:
                         return math.inf
                     distances = self._graph_distances([node['id']], robot, now)
-                    return (math.hypot(pose['x'] - node['x'], pose['y'] - node['y'])
+                    return (leg_length(pose['x'], node['x'], pose['y'], node['y'])
                             + distances.get(goal['id'], math.inf))
                 # Unknown corridor ahead: go back whenever the way behind is known.
                 turn_back = via(behind) < via(ahead)
@@ -54,8 +56,11 @@ class GoalStateMixin:
             if branch['status'] != 'BLOCKED':
                 branch['status'] = 'OPEN'  # visited_by stays: it is being explored
         peer = report.get('peer')
-        self.avoid.setdefault(robot, {})[(node['id'], key)] = {
-            'peer': peer, 'peer_trail': self.trails.get(peer), 'until': now + 60.0}
+        if peer is not None:
+            # No teammate named (e.g. turning round for the goal): nothing to
+            # make way for, so the corridor stays usable for routing.
+            self.avoid.setdefault(robot, {})[(node['id'], key)] = {
+                'peer': peer, 'peer_trail': self.trails.get(peer), 'until': now + 60.0}
         self.frontier_claims.pop(robot, None)
 
     def _avoided(self, robot, node_id, key, now):
@@ -86,8 +91,11 @@ class GoalStateMixin:
                 return True
         return False
 
-    def _graph_distances(self, sources, robot, now, skip_node=None, *, skip_start=False):
+    def _graph_distances(self, sources, robot, now, skip_node=None, *, skip_start=False,
+                         parents=None):
         """Map distance from every node to the nearest of sources."""
+        # A ``parents`` dict is filled with node -> (previous node, branch key)
+        # so the shortest route can be read back.
         best = {source: 0.0 for source in sources}
         queue = [(0.0, source) for source in sources]
         heapq.heapify(queue)
@@ -107,9 +115,11 @@ class GoalStateMixin:
                     continue
                 if branch.get('hidden_by') not in (None, robot):
                     continue
-                step = cost + math.hypot(other['x'] - node['x'], other['y'] - node['y'])
+                step = cost + leg_length(other['x'], node['x'], other['y'], node['y'])
                 if step < best.get(other['id'], math.inf):
                     best[other['id']] = step
+                    if parents is not None:
+                        parents[other['id']] = (node_id, key)
                     heapq.heappush(queue, (step, other['id']))
         return best
 
@@ -158,6 +168,12 @@ class GoalStateMixin:
         if branch is not None:
             failed = branch.setdefault('failed_by', {})
             failed[report['robot']] = failed.get(report['robot'], 0) + 1
+            if (sum(failed.values()) >= ARM_FAIL_LIMIT and branch.get('leads_to') is None
+                    and not branch.get('arrived_by')):
+                # Nobody gets onto it: a false arm. Stop sending robots there.
+                branch['status'] = 'BLOCKED'
+                branch['owner'] = None
+                branch['phantom'] = True
 
     def set_goal(self, report):
         if self.goal is None:
@@ -169,7 +185,9 @@ class GoalStateMixin:
 
     def routing_revision(self):
         """Version graph changes that can invalidate a prefetched route."""
-        signature = (self.goal is not None, tuple(
+        # A robot waiting at a junction asks again when its goal phase flips.
+        phases = tuple(sorted((robot, plan['phase']) for robot, plan in self.plans.items()))
+        signature = (self.goal is not None, phases, tuple(
             (node['id'], node['kind'], tuple(
                 (key, branch.get('leads_to'), branch['status'] == 'BLOCKED',
                  branch.get('hidden_by'), bool(branch.get('observed_exit')),
@@ -194,6 +212,8 @@ class GoalStateMixin:
                        'yield_junction': p['yield_junction'],
                        'yield_escape_heading': p['yield_escape_heading'],
                        'blocked_behind': p.get('blocked_behind', False),
+                       'dead_end_behind': p.get('dead_end_behind', False),
+                       'backing_out': p.get('backing_out', False),
                        'route_waiting': p.get('route_waiting', False),
                        'waiting_for': p.get('waiting_for'),
                        'junction_reached': name in self.junction_reached}
@@ -202,4 +222,5 @@ class GoalStateMixin:
             },
             'junctions': list(self.junctions.values()),
             'assignments': dict(self.assignments),
+            'goal_plans': self.goal_plan_snapshot(now),
         }

@@ -66,13 +66,36 @@ class TeamMapTest(unittest.TestCase):
         self.assertEqual(west['id'], self.leads(a, WEST)['node'])
         self.assertEqual(east['id'], self.leads(a, EAST)['node'])
 
-    def test_conflicting_link_keeps_first(self):
+    def test_straight_run_past_known_junction_links_on(self):
+        # mbot2 drove straight past J2 without seeing it and reached J3.
         j1, _ = self.junction('mbot1', 0.0, 0.0, 0.0, 0.0)
         j2, _ = self.junction('mbot1', 0.5, 0.0, 0.0, 0.0)
         self.ledger.trails['mbot2'] = (j1['id'], EAST)
         j3, _ = self.junction('mbot2', 1.5, 0.0, 0.0, 0.0)
         self.assertEqual(j2['id'], self.leads(j1, EAST)['node'])
+        self.assertEqual(j3['id'], self.leads(j2, EAST)['node'])
+        self.assertEqual(j2['id'], self.leads(j3, WEST)['node'])
+        self.assertEqual([], self.ledger.link_conflicts)
+
+    def test_conflicting_link_keeps_first(self):
+        j1, _ = self.junction('mbot1', 0.0, 0.0, 0.0, 0.0)
+        j2, _ = self.junction('mbot1', 0.5, 0.0, 0.0, 0.0)
+        self.ledger.trails['mbot2'] = (j1['id'], EAST)
+        # Arrives heading north: not a straight run past J2, so not provable.
+        self.junction('mbot2', 1.5, 0.5, math.pi / 2, math.pi / 2)
+        self.assertEqual(j2['id'], self.leads(j1, EAST)['node'])
         self.assertEqual(1, len(self.ledger.link_conflicts))
+
+    def test_return_past_unreported_corner_is_no_conflict(self):
+        # Driving back, a robot does not report the corner it turns at.
+        j1, _ = self.junction('mbot1', 0.0, 0.0, 0.0, 0.0)
+        corner = self.node('mbot1', 'CORNER', 0.5, 0.0, 0.0, exit_heading=math.pi / 2)
+        j2, _ = self.junction('mbot1', 0.5, 0.5, math.pi / 2, math.pi / 2)
+        self.ledger.trails['mbot2'] = (j2['id'], direction_key(-math.pi / 2))
+        again, _ = self.junction('mbot2', 0.0, 0.0, math.pi, math.pi)
+        self.assertEqual(j1['id'], again['id'])
+        self.assertEqual(corner['id'], self.leads(j1, EAST)['node'])
+        self.assertEqual([], self.ledger.link_conflicts)
 
     def test_all_start_reports_share_one_node(self):
         ids = {self.node(robot, 'START', x, -1.25, 0.0, heading=0.0)['id']

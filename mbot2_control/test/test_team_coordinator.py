@@ -42,6 +42,16 @@ class TeamLedgerTest(unittest.TestCase):
         self.assertEqual('E', result['exit_cardinal'])
         self.assertIsNone(result['next_node_id'])
 
+    def test_snapshot_passes_on_dead_end_and_back_out_flags(self):
+        # Teammates read these from /maze_team/state to settle head-on meetings.
+        self.ledger.update_pose({'robot': 'mbot1', 'x': -2, 'y': 0,
+                                 'dead_end_behind': True, 'backing_out': True}, 11.0)
+        robots = self.ledger.snapshot(11.0)['robots']
+        self.assertTrue(robots['mbot1']['dead_end_behind'])
+        self.assertTrue(robots['mbot1']['backing_out'])
+        self.assertFalse(robots['mbot2']['dead_end_behind'])
+        self.assertFalse(robots['mbot2']['backing_out'])
+
     def test_duplicate_request_is_idempotent(self):
         first = self.ledger.request_branch(request('mbot1', 'a'), 10.0)
         repeat = self.ledger.request_branch(request('mbot1', 'a'), 11.0)

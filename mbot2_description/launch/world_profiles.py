@@ -5,6 +5,7 @@ import re
 import xml.etree.ElementTree as ET
 
 DEFAULT_WORLD = 'Map1'
+MAX_ROBOTS = 5
 WORLD_NAME_RE = re.compile(r'^[A-Za-z0-9_]+$')
 
 # name, x (m), y (m), yaw (rad) · หุ่นตัวแรกอยู่หน้าสุด หันเข้าเขาวงกต (+x)
@@ -12,18 +13,25 @@ _SEED7_SPAWNS = (
     ('mbot1', -1.95, -1.25, 0.0),
     ('mbot2', -2.20, -1.25, 0.0),
     ('mbot3', -2.45, -1.25, 0.0),
+    ('mbot4', -2.70, -1.25, 0.0),
+    ('mbot5', -2.95, -1.25, 0.0),
 )
 # Map1: กล่องเริ่มกว้าง 0.80 ม. กลางอยู่ที่ (-3.5, 3) เส้นนำเข้าวิ่งไป +x หุ่นเรียงแถวบนเส้นนั้น
+# ตัวที่ 4–5 อยู่หลังกล่องเริ่ม (พื้นใน Map1.sdf ขยายเป็น 9.0 ม. ให้รองรับแล้ว)
 _MAP1_SPAWNS = (
     ('mbot1', -3.25, 3.00, 0.0),
     ('mbot2', -3.50, 3.00, 0.0),
     ('mbot3', -3.75, 3.00, 0.0),
+    ('mbot4', -4.00, 3.00, 0.0),
+    ('mbot5', -4.25, 3.00, 0.0),
 )
 # Map1_Walled/Map2: แผ่นเริ่มที่ (-3, 3) เส้นแรกวิ่งไป +x ตัวที่ 2–3 ต่อแถวด้านหลังแผ่นเริ่ม
 _GRID16_SPAWNS = (
     ('mbot1', -3.00, 3.00, 0.0),
     ('mbot2', -3.25, 3.00, 0.0),
     ('mbot3', -3.50, 3.00, 0.0),
+    ('mbot4', -3.75, 3.00, 0.0),
+    ('mbot5', -4.00, 3.00, 0.0),
 )
 
 # MapLoop1 (สร้างด้วย scripts/generate_maze_world.py --seed 12): โหนดแรกอยู่ที่ (-1.8, -0.2)
@@ -51,6 +59,17 @@ def gazebo_world_name(sdf_path):
     if world is None or not world.get('name'):
         raise ValueError(f'{os.path.basename(sdf_path)} has no <world name>')
     return world.get('name')
+
+
+def spawns_for(world, robot_count):
+    """จุดวางหุ่น `robot_count` ตัวแรก (1 ถึง MAX_ROBOTS) ของสนามที่ resolve() คืนมา."""
+    try:
+        count = int(robot_count)
+    except (TypeError, ValueError):
+        raise ValueError(f'robot_count must be a number: {robot_count!r}') from None
+    if not 1 <= count <= min(MAX_ROBOTS, len(world['spawns'])):
+        raise ValueError(f'robot_count must be 1 to {MAX_ROBOTS}: {robot_count!r}')
+    return world['spawns'][:count]
 
 
 def resolve(worlds_dir, world):

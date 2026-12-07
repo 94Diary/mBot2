@@ -12,6 +12,9 @@ from .config import (
     HEAD_ON_HEADING_RAD,
     RGB_FRONT_OFFSET_M,
     JUNCTION_ESCAPE_DISTANCE_M,
+    ROUTE_PIVOT_SHIFT_MAX_M,
+    ROUTE_UNPLANNED_MIN_AHEAD_M,
+    ROUTE_UNPLANNED_LATERAL_M,
     HEAD_ON_DECISION_SECONDS,
     HEAD_ON_FALLBACK_SECONDS,
     START_LEADER_AHEAD_M,
@@ -19,6 +22,9 @@ from .config import (
     START_GATE_TIMEOUT_SECONDS,
     CLEAR_AHEAD_M,
     CLEAR_SIDE_M,
+    BACK_OUT_SIGNAL_SECONDS,
+    DEAD_END_CLEAR_AT_JUNCTION_M,
+    SAME_LINE_LATERAL_M,
     FOLLOW,
     APPROACH_JUNCTION,
     JUNCTION_PAUSE,
@@ -140,6 +146,105 @@ class TeamMotionMixin:
                 self.get_logger().info('ทีมเจอเป้าหมายแล้ว และทางกลับใกล้กว่า: กลับตัวไปเป้าหมาย')
                 self._begin_turn_back(None)
 
+    def _apply_goal_plan(self, now):
+        """Follow the route the team planned to the goal (after the shortcut window)."""
+        plan = self.goal_plan
+        if (not self.team_enabled or plan is None or plan.get('phase') != 'ROUTE'
+                or self.state in (GOAL_PARKING, GOAL_REACHED) or self.escape is not None):
+            return
+        if plan.get('plan_id') != self.goal_plan_id:
+            self.goal_plan_id = plan.get('plan_id')
+            self.route_steps = [dict(step) for step in plan.get('route', [])]
+            self.route_after = FOLLOW
+            # No known route yet: ask at each junction as before.
+            self.goal_route_active = bool(self.route_steps)
+            nodes = ' -> '.join(f"J{step['node']}" for step in self.route_steps)
+            self.get_logger().info(
+                f"ทีมวางเส้นทางไปเป้าหมายให้ ({plan.get('reason')}): {nodes or 'ยังไม่มี'}")
+            if self.goal_route_active:
+                # A prefetched answer may point elsewhere: the plan wins.
+                self._drop_ahead_request()
+        if (plan.get('turn_back') and plan.get('assumed_returning') == self.returning
+                and now >= self.goal_turn_hold_until
+                and self.state in (FOLLOW, APPROACH_JUNCTION, BRANCH_CAPTURE,
+                                   ALIGN_LINE, RETURNING)):
+            self.get_logger().info('ทางไปเป้าหมายอยู่ข้างหลัง: กลับตัวตามแผนของทีม')
+            self._begin_turn_back(None)
+            if self.state == TURNING:
+                # Until the team sees the turn in our POSE, ignore turn_back.
+                self.goal_turn_hold_until = now + 3.0
+
+    def _arrive_with_route_step(self):
+        """Cross straight or turn onto the exit at a node of the planned route."""
+        # Returns 'pass', 'turn', or None when this node is not on the route.
+        hx, hy = self.outer_hit_world
+        index = next((i for i, step in enumerate(self.route_steps)
+                      if math.hypot(step['x'] - hx, step['y'] - hy) <= 0.15), None)
+        if index is None:
+            return self._pass_unplanned_node(hx, hy)
+        del self.route_steps[:index]  # nodes the robot already went past
+        step = self.route_steps.pop(0)
+        self._team_report({'type': 'ROUTE_STEP', 'node': step['node'],
+                           'exit_dir': step['exit_dir']})
+        self.active_junction_world = (step['x'], step['y'])
+        self.trigger_resume_distance = self.distance_total + JUNCTION_ESCAPE_DISTANCE_M
+        turn = angle_difference(float(step['heading']), self._world_pose()[2])
+        if abs(turn) <= 0.35:
+            self.get_logger().info(f"ผ่าน J{step['node']} ตรงไปตามแผนไปเป้าหมาย")
+            self.returning = False
+            if self.state != FOLLOW:
+                self._change_state(FOLLOW)
+            self.outer_hit_position = None
+            self.outer_hit_world = None
+            self.outer_hit_sides = set()
+            return 'pass'
+        self.get_logger().info(f"J{step['node']}: เลี้ยวตามแผนไปเป้าหมาย")
+        self.branch_angle = turn
+        self.branch_target_yaw = self.pose[2] + turn
+        # Pivot on the mapped node, not on the hit: a wobble can touch an
+        # outer sensor up to ~10 cm before the corner (MapLoop1: every turn
+        # that pivoted 7-10 cm short drove beside the new arm, never onto it).
+        heading = self._world_pose()[2]
+        along = ((step['x'] - hx) * math.cos(heading)
+                 + (step['y'] - hy) * math.sin(heading))
+        along = max(-ROUTE_PIVOT_SHIFT_MAX_M, min(ROUTE_PIVOT_SHIFT_MAX_M, along))
+        px, py = self.outer_hit_position
+        self.center_target = (px + along * math.cos(self.pose[2]),
+                              py + along * math.sin(self.pose[2]))
+        self.center_heading = self.pose[2]
+        self.scan_pending = False
+        self.await_ahead_choice = False
+        self.junction_needs_request = False
+        self.center_on_axle = True
+        self._change_state(CENTERING)
+        return 'turn'
+
+    def _pass_unplanned_node(self, hx, hy):
+        """Drive straight over a node the plan does not list when it points on."""
+        # The team map can miss a junction between two planned nodes (a link
+        # it ignored: MapLoop1 run_p11 J49 between J37 and J40). If the next
+        # planned node lies straight ahead, the line goes on there: cross
+        # without stopping to scan. Otherwise None: scan and ask as before.
+        if not self.route_steps:
+            return None
+        step = self.route_steps[0]
+        heading = self._world_pose()[2]
+        dx, dy = step['x'] - hx, step['y'] - hy
+        along = dx * math.cos(heading) + dy * math.sin(heading)
+        lateral = abs(-dx * math.sin(heading) + dy * math.cos(heading))
+        if along < ROUTE_UNPLANNED_MIN_AHEAD_M or lateral > ROUTE_UNPLANNED_LATERAL_M:
+            return None
+        self.get_logger().info(
+            f"เจอแยกที่ไม่อยู่ในแผน แต่ J{step['node']} ถัดไปอยู่ตรงหน้า: ผ่านตรงไปไม่หยุดสแกน")
+        self.returning = False
+        if self.state != FOLLOW:
+            self._change_state(FOLLOW)
+        self.trigger_resume_distance = self.distance_total + JUNCTION_ESCAPE_DISTANCE_M
+        self.outer_hit_position = None
+        self.outer_hit_world = None
+        self.outer_hit_sides = set()
+        return 'pass'
+
     def _on_head_on(self, name, peer):
         """Ask the team who hides; True while this robot must stay put."""
         now = time.monotonic()
@@ -157,8 +262,29 @@ class TeamMotionMixin:
             return True
         return False
 
+    def _update_dead_end_behind(self):
+        """Forget the dead end behind once back at a junction with room."""
+        if not self.dead_end_behind:
+            return
+        pose = self._world_pose()
+        if pose is None:
+            return
+        for node in self.team_nodes:
+            if (node.get('kind') == 'JUNCTION'
+                    and math.hypot(node['x'] - pose[0], node['y'] - pose[1])
+                    <= DEAD_END_CLEAR_AT_JUNCTION_M):
+                self.dead_end_behind = False
+                return
+
     def _should_turn_back(self, name, peer):
         """Decide which of two robots meeting head-on turns round (both agree)."""
+        # A robot coming out of a dead end has nowhere to go but out: turning
+        # it round only drives it into the wall again. MapLoop1, 3 robots: one
+        # turned for a teammate, hit the wall, turned back, met it again, for
+        # good; the two behind waited on it the whole time.
+        mine, theirs = self.dead_end_behind, bool(peer.get('dead_end_behind', False))
+        if mine != theirs:
+            return theirs
         mine = self._peer_behind_close()
         theirs = bool(peer.get('blocked_behind', False))
         if mine != theirs:
@@ -170,8 +296,13 @@ class TeamMotionMixin:
 
     def _begin_turn_back(self, peer):
         """Meeting a teammate head-on: it already explores this corridor."""
+        if self.dead_end_behind:
+            return  # only a wall behind: the others make room instead
         if self._peer_behind_close():
-            return  # turning would swing into the teammate behind; wait
+            # Turning would swing into the teammate behind. Wait, and ask it
+            # (and any queue behind it) to turn first, so the way opens.
+            self.back_out_until = time.monotonic() + BACK_OUT_SIGNAL_SECONDS
+            return
         if (self.state == CENTERING and not self.junction_needs_request
                 and not self.scan_pending and not self.await_ahead_choice
                 and self.active_team_branch is not None):
@@ -285,6 +416,7 @@ class TeamMotionMixin:
         try:
             data = json.loads(msg.data)
             self.team_goal = data.get('goal')
+            self.goal_plan = (data.get('goal_plans') or {}).get(self.robot_id)
             self.team_routing_revision = data.get('routing_revision')
             self.team_nodes = data.get('junctions', [])
             self.team_peers = {
@@ -308,7 +440,7 @@ class TeamMotionMixin:
             dx, dy = peer['x'] - pose[0], peer['y'] - pose[1]
             forward = dx * math.cos(pose[2]) + dy * math.sin(pose[2])
             side = abs(-dx * math.sin(pose[2]) + dy * math.cos(pose[2]))
-            if 0.0 < forward < 0.7 and side < 0.32:
+            if 0.0 < forward < 0.7 and side < SAME_LINE_LATERAL_M:
                 if closest is None or forward < closest[2]:
                     closest = (name, peer, forward)
         return closest
@@ -420,11 +552,29 @@ class TeamMotionMixin:
             opposite = abs(angle_difference(peer['heading'], pose[2]))
             if peer.get('state') in PIVOTING_STATES + (GOAL_REACHED, GOAL_PARKING):
                 continue  # stopped where it is: walk up and wait behind it
-            if (0.0 < forward < HEAD_ON_DETECT_M and side < 0.32
+            # Sideways offset from whichever robot faces the line better: one
+            # still squaring up after a turn is a few degrees off, which at a
+            # metre swings a teammate on our own line outside the limit.
+            side = min(side, abs(dx * math.sin(peer['heading'])
+                                 - dy * math.cos(peer['heading'])))
+            if (0.0 < forward < HEAD_ON_DETECT_M and side < SAME_LINE_LATERAL_M
                     and opposite > HEAD_ON_HEADING_RAD):
                 if closest is None or forward < closest[2]:
                     closest = (name, peer, forward)
         return closest
+
+    def _backing_out_peer_ahead(self):
+        """Name a teammate just ahead, its back to us, that waits on us to turn."""
+        pose = self._world_pose()
+        if pose is None:
+            return None
+        for name, peer in self.team_peers.items():
+            if (peer.get('backing_out')
+                    and abs(angle_difference(peer.get('heading', 0.0), pose[2])) < math.pi / 2
+                    and self._in_front(pose, peer['x'], peer['y'],
+                                       YIELD_REAR_CLEARANCE_M + 0.10, SAME_LINE_LATERAL_M)):
+                return name
+        return None
 
     def _peer_behind_close(self):
         pose = self._world_pose()
@@ -434,7 +584,7 @@ class TeamMotionMixin:
             dx, dy = peer['x'] - pose[0], peer['y'] - pose[1]
             forward = dx * math.cos(pose[2]) + dy * math.sin(pose[2])
             side = abs(-dx * math.sin(pose[2]) + dy * math.cos(pose[2]))
-            if -YIELD_REAR_CLEARANCE_M < forward < 0.0 and side < 0.32:
+            if -YIELD_REAR_CLEARANCE_M < forward < 0.0 and side < SAME_LINE_LATERAL_M:
                 return True
         return False
 

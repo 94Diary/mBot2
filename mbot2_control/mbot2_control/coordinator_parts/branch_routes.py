@@ -3,6 +3,7 @@
 import heapq
 import math
 from .config import (
+    leg_length,
     CARDINAL_DIRECTIONS,
     PEER_TIMEOUT_SECONDS,
     JUNCTION_REACHED_M,
@@ -29,7 +30,7 @@ class BranchRoutesMixin:
                 continue
             distances = self._graph_distances([neighbor['id']], robot, now, skip_node=node_id)
             if goal['id'] in distances:
-                distance = math.hypot(neighbor['x'] - node['x'], neighbor['y'] - node['y'])
+                distance = leg_length(neighbor['x'], node['x'], neighbor['y'], node['y'])
                 yield distance + distances[goal['id']], option, key
 
     def _robots_queued_behind(self, robot, now):
@@ -108,7 +109,7 @@ class BranchRoutesMixin:
                 continue
             # Never count a route that needs to return through this junction.
             distances = self._graph_distances([neighbor['id']], robot, now, skip_node=node_id)
-            first_leg = math.hypot(neighbor['x'] - node['x'], neighbor['y'] - node['y'])
+            first_leg = leg_length(neighbor['x'], node['x'], neighbor['y'], node['y'])
             for task, target_branch in targets.items():
                 if task[0] not in distances:
                     continue
@@ -118,6 +119,79 @@ class BranchRoutesMixin:
                 score = (task == assigned_key, 0, -first_leg - distances[task[0]],
                          not target_branch['visited_by'])
                 yield score, option, key, reason, task
+
+    def _unfinished(self, node):
+        """Tell whether a junction still has an arm nobody has mapped yet."""
+        # Owned arms count too: their explorer may come back with nothing.
+        return node['kind'] == 'JUNCTION' and any(
+            branch['status'] != 'BLOCKED' and branch.get('leads_to') is None
+            and branch.get('hidden_by') is None
+            and (not branch.get('arrived_by') or branch.get('observed_exit'))
+            for branch in node['branches'].values())
+
+    def _standby_spots(self, node):
+        """Junctions one known link (corners passed) away from a node."""
+        for branch in node['branches'].values():
+            link = branch.get('leads_to')
+            if branch['status'] == 'BLOCKED':
+                continue
+            for _ in range(len(self.junctions)):
+                there = self.junctions.get(link['node']) if link else None
+                if there is None or there['kind'] != 'CORNER':
+                    break
+                arms = [k for k in there['branches'] if k != link['enter_dir']]
+                link = there['branches'][arms[0]].get('leads_to') if len(arms) == 1 else None
+            if there is not None and there['kind'] == 'JUNCTION' and there['id'] != node['id']:
+                yield there['id']
+
+    def _standby_target(self, node, robot, now):
+        """Where an idle robot waits: beside the nearest unfinished junction."""
+        # One junction short of it, so a teammate coming back out of the
+        # unfinished arm has room; a spot or junction another idle robot
+        # already waits for goes to the next nearest one.
+        taken = {claim for other, claim in self.standby.items()
+                 if other != robot and self._live(other, now)}
+        taken_spots = {spot for _, spot in taken}
+        taken_nodes = {unfinished for unfinished, _ in taken}
+        reach = self._graph_distances([node['id']], robot, now, skip_start=True)
+        best = None
+        for unfinished in self.junctions.values():
+            if unfinished['id'] in taken_nodes or not self._unfinished(unfinished):
+                continue
+            for spot in self._standby_spots(unfinished):
+                if spot in taken_spots or spot not in reach:
+                    continue
+                candidate = (reach[spot], spot, unfinished['id'])
+                if best is None or candidate < best:
+                    best = candidate
+        return None if best is None else (best[2], best[1])
+
+    def _standby_choices(self, node, choices, robot, now, queued, inbound_key):
+        """Head for the standby spot; nothing to yield once standing on it."""
+        target = self._standby_target(node, robot, now)
+        if target is None:
+            return
+        self.standby[robot] = target
+        spot = target[1]
+        if spot == node['id']:
+            return  # already beside the unfinished junction: wait here
+        node_id = node['id']
+        for option, key in choices:
+            branch = node['branches'][key]
+            link = branch.get('leads_to')
+            if (link is None or branch['status'] == 'BLOCKED'
+                    or branch.get('hidden_by') not in (None, robot)
+                    or self._avoided(robot, node_id, key, now)
+                    or (queued and key == inbound_key)):
+                continue
+            neighbor = self.junctions.get(link['node'])
+            if neighbor is None or neighbor['id'] == node_id or neighbor['kind'] == 'START':
+                continue
+            distances = self._graph_distances(
+                [neighbor['id']], robot, now, skip_node=node_id, skip_start=True)
+            if spot in distances:
+                first_leg = leg_length(neighbor['x'], node['x'], neighbor['y'], node['y'])
+                yield (-first_leg - distances[spot],), option, key
 
     def _waiting_choices(self, node, choices, robot, now, queued, inbound_key):
         """Move toward a newer clear junction over confirmed links only."""
@@ -156,7 +230,7 @@ class BranchRoutesMixin:
             available = targets & distances.keys()
             if available:
                 target = max(available)
-                first_leg = math.hypot(neighbor['x'] - node['x'], neighbor['y'] - node['y'])
+                first_leg = leg_length(neighbor['x'], node['x'], neighbor['y'], node['y'])
                 yield (target, -first_leg - distances[target]), option, key
 
     def request_branch(self, report, now):
@@ -204,8 +278,19 @@ class BranchRoutesMixin:
             })
 
         queued = set()
+        self.standby.pop(robot, None)  # chosen afresh at every junction
         if self.goal is not None:
             self.frontier_claims.pop(robot, None)
+            if self._explore_phase(robot):
+                # Shortcut window: try a new branch here, aimed toward the goal.
+                for score, option, key in self._shortcut_choices(
+                        node, choices, robot, now, inbound_key):
+                    candidates.append(((score,), -len(candidates), option, key,
+                                       'EXPLORE_SHORTCUT', None))
+                if not candidates:
+                    self._end_explore(self.plans[robot], 'NO_SHORTCUT_HERE')
+                    self.update_goal_plans(now)
+        if self.goal is not None and not candidates:
             for distance, option, key in self._goal_choices(node, choices, robot, now):
                 candidates.append(((-distance,), -len(candidates), option, key,
                                    'ROUTE_TO_GOAL', None))
@@ -217,6 +302,14 @@ class BranchRoutesMixin:
                     reason = 'EXPLORE_GOAL_CONNECTION'
                 candidates.append((score, -len(candidates), option, key, reason, task))
         if not candidates and self.goal is None:
+            for score, option, key in self._standby_choices(
+                    node, choices, robot, now, queued, inbound_key):
+                candidates.append((score, -len(candidates), option, key,
+                                   'TOWARD_STANDBY', None))
+            if not candidates and self.standby.get(robot, (None, node['id']))[1] != node['id']:
+                del self.standby[robot]  # no offered exit gets there: free the spot
+        if not candidates and self.goal is None and robot not in self.standby:
+            # Nothing unfinished anywhere: the old rule clears the way.
             for score, option, key in self._waiting_choices(
                     node, choices, robot, now, queued, inbound_key):
                 candidates.append((score, -len(candidates), option, key,
@@ -299,7 +392,7 @@ class BranchRoutesMixin:
                 other = self.junctions.get(link['node'])
                 if other is None:
                     continue
-                step = cost + math.hypot(other['x'] - node['x'], other['y'] - node['y'])
+                step = cost + leg_length(other['x'], node['x'], other['y'], node['y'])
                 if step < best.get(other['id'], math.inf):
                     best[other['id']] = step
                     came_from[other['id']] = (node_id, key)

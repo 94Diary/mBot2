@@ -26,7 +26,7 @@ colcon build --packages-select mbot2_control mbot2_description --symlink-install
 source install/setup.bash
 
 # หลายหุ่น (ตัวหลัก): Gazebo + bridge + team_coordinator + maze_solver ทุกตัว
-ros2 launch mbot2_description two_mbot2.launch.py            # robot_count:=2|3 (ค่าเริ่มต้น 3)
+ros2 launch mbot2_description two_mbot2.launch.py            # robot_count:=1..5 (ค่าเริ่มต้น 3), world:=Map1 (ค่าเริ่มต้น) | MapLoop1 (มีวง)
 #   start_controllers:=false  เปิดแค่ซิม ไม่เปิดตัวควบคุม
 #   headless:=true            ไม่เปิดหน้าต่าง 3D
 
@@ -36,6 +36,7 @@ ros2 run mbot2_control maze_solver
 
 # ดูการตัดสินใจของทีม
 ros2 topic echo /maze_team/decision   # หรือ /maze_team/state, /maze_team/report, /mbot1/trail
+ros2 run mbot2_control team_map_view  # แผนที่ทีมเป็นตัวอักษรในเทอร์มินัล (กด 1-5 ดูทางที่หุ่นเดิน, q ออก)
 ```
 
 เทสต์ (อยู่ใน `mbot2_control/test/`):
@@ -45,29 +46,60 @@ colcon test --packages-select mbot2_control && colcon test-result --verbose
 cd ~/ros2_ws/src/mbot2_control && python3 -m pytest test/test_team_coordinator.py -k distinct
 ```
 - `test_team_coordinator.py` ทดสอบ `TeamLedger` ล้วนๆ โดยไม่ต้องใช้ ROS; `test_team_ros.py` ทดสอบผ่าน topic จริงโดยไม่ต้องเปิด Gazebo; ที่เหลือคือ lint (flake8/pep257/copyright)
-- ณ 2026-10-29 `test_stale_claim_can_be_reused` ล้มอยู่ก่อนแล้ว
+- `test_team_goal_plan.py` ทดสอบช่วงสำรวจหาทางลัดและเส้นทางไปเป้าหมาย (`goal_plans`)
+- `test_junction_scan.py` ทดสอบ `maze_solver` จริงบนพื้นจำลอง (`FloorHarness`) โดยไม่ต้องเปิด Gazebo: ใช้เทสต์เป็นตัวพิสูจน์พฤติกรรมของหุ่นก่อนลงซิม
+- ณ 2026-12-08 เทสต์ทั้งหมดผ่าน (263 ผ่าน, 1 ข้าม) ยกเว้น `test_pep257` ที่ล้มอยู่ก่อนแล้วจากไฟล์เก่า (เช่น `modules/__init__.py`) ใช้ `-k "not pep257"` ข้ามได้
+- **`test_team_ros.py` ส่งรายงานปลอมใน topic จริง** ถ้าเปิดซิมอยู่ใน ROS domain เดียวกัน แผนที่ทีมของซิมจะเสีย ให้รันซิมด้วย `ROS_DOMAIN_ID` อื่น หรือปิดซิมก่อนรันเทสต์ (ที่ผ่านมาซิมใช้ `ROS_DOMAIN_ID=37` เสมอ ส่วนเทสต์ใช้ domain 0)
 
 เมื่อแก้ launch, xacro, `.sdf`, `package.xml` หรือ `setup.py` ต้อง build ใหม่และสั่ง launch ใหม่ แม้จะใช้ `--symlink-install` ก็ตาม
+
+### รันซิมแบบวัดผล (ใช้ซ้ำได้ ไม่ต้องนั่งดู)
+```bash
+export LIBGL_ALWAYS_SOFTWARE=1 ROS_DOMAIN_ID=37          # domain 37 กันชนกับเทสต์ (domain 0)
+ps aux | grep '[i]gn gazebo'                              # ต้องว่าง ถ้ามี Gazebo ค้างอยู่ให้ pkill ก่อน ไม่งั้นข้อมูลปนกัน
+ros2 launch mbot2_description two_mbot2.launch.py world:=MapLoop1 robot_count:=3 headless:=true > launch.log 2>&1 &
+python3 ~/ros2_ws/src/mbot2_description/scripts/record_team.py team.jsonl 3   # Ctrl+C แล้วได้ team.summary.json (เวลาถึงเป้าเป็น sim time)
+```
+- ซิม 3 ตัวบน MapLoop1 เดินที่ประมาณ 0.5–0.7 เท่าของเวลาจริง (RTF) จึงใช้เวลาจริง 10–40 นาทีต่อรอบ ให้ดูผลจาก **sim time** ใน `team.summary.json` ไม่ใช่นาฬิกา
+- ต้องมีตัวหยุดอัตโนมัติ (หยุดเมื่อทุกตัวถึงเป้า หรือไม่มีหุ่นตัวไหนขยับเกิน 0.4 ม. ใน 180 วินาทีของซิม) ไม่งั้นซิมจะวิ่งต่อไปเปล่าๆ; สคริปต์ช่วยรัน (`sim_p2.sh`, `stop_when_done.py`, `stop_sim.sh`) อยู่ในเครื่องผู้พัฒนาที่ `~/claude_check_ws/` **ยังไม่อยู่ใน repo**
+- ผลทดสอบทุกรอบของ 2026-12-07 ถึง 08 (ทำอะไร ผลก่อน/หลัง ทำไมผ่านหรือติด) อยู่ที่ `TestSim.md`
+
+## สถานะงานล่าสุด (อัปเดต 2026-12-08)
+แผนใหญ่อยู่ที่ `docs/superpowers/specs/2026-12-06-fast-swarm-loop-maze-design.md` แบ่งเป็นช่วง:
+- **ช่วง 1 (เสร็จ):** สนาม `MapLoop1` มีวง สร้างจาก seed 12 (`maze_gen.py`), `record_team.py` วัดเป็น sim time, วัด baseline
+- **ช่วง 2 (เสร็จ):** เจอกำแพงแล้วกลับตัว 180° อยู่กับที่ (ไม่ถอย) และงานสำรอง `TOWARD_UNKNOWN_END` ผล: 1 ตัวถึงเป้า 329.7 วินาที (เดิมค้างถาวร) 3 ตัวถึงเป้าครบ 387.6 วินาที
+- **ช่วง 3 (เสร็จบางส่วน):** ลดเวลาที่มุม/แยก
+  - ใช้แล้ว: ตัดสินแยกจากการวิ่งผ่าน (`DRIVEOVER`, ไม่ต้องหมุนสแกนที่แยกชัดเจน), สแกนมุมข้างเดียว, หมุนตรงจุดในแผนที่ตอนเลี้ยวตามแผน, นับระยะพ้นแยกใหม่หลังหมุนเสร็จ (`turn_at_junction`), หุ่นว่างไปรอข้างแยกที่มีกิ่งค้าง (`TOWARD_STANDBY`)
+  - **ถอยแล้ว:** ให้ `ALIGN_LINE` ออกด้วยเซนเซอร์ในตัวเดียว และ `OFF_CENTRE_SPEED` 0.35 ม./วินาที เพราะทำให้สแกนหลอกและหลุดเส้นเยอะ (ดู `TestSim.md` รอบ 14–15 ของ 7 ธ.ค.)
+- **งานวันที่ 2026-12-08:** แก้ deadlock 3 ตัวค้างใน MapLoop1 (`run_p8`) ด้วย `dead_end_behind` + `backing_out` + `SAME_LINE_LATERAL_M = 0.20` (ดู `MULTI_ROBOT.md` หัวข้อสวนกันแล้วกลับตัว และ `toRealbot.md` ข้อ 2.10) ผลซิม 3 ตัว: ถึงเป้าครบที่ 333.6 วินาที (ดีที่สุดที่เคยวัดบน MapLoop1)
+- **เพิ่มเติม:** ตัวดูแผนที่ทีมในเทอร์มินัล (`team_map_view`, `map_view.py`), เส้นทางที่หุ่นเดินเก็บใน coordinator ไว้แสดงผลเท่านั้น, ปิดการอ่าน `joint_states` ใน `maze_solver` (param `use_wheel_encoder`, ค่าเริ่มต้น False เพราะซิมส่ง ~650 ข้อความ/วินาทีต่อหุ่นจนกิน CPU)
+- **ยังค้าง:** หลุดเส้นตอนเลี้ยวที่มุม (เช่น J18), สแกนหลอกที่เหลือหลังหลุดเส้นต่อจากเลี้ยวตามแผน, ลิงก์แผนที่ขัดกัน (`map link ignored` ปลายกิ่งเลยไม่รู้) ช่วง 4 (รองรับวงในตัวกลางให้ครบ) และช่วงที่ต้องใช้ตำแหน่งแทน Gazebo ground truth ยังไม่ได้ทำ; `backing_out` ผ่านแค่เทสต์ ยังไม่เคยเกิดในซิม
+- เอกสารอื่นที่ควรอ่านตามลำดับ: `README.md` (ภาพรวม/วิธีรัน) → `mbot2_control/MULTI_ROBOT.md` (พฤติกรรมของทีม) → `toRealbot.md` (ต้องแก้อะไรก่อนขึ้นหุ่นจริง) → `TestSim.md` (ผลซิมทุกรอบ) → `docs/superpowers/specs|plans/` (เหตุผลการออกแบบแต่ละช่วง) → `docs/superpowers/deferred-minors.md` (ข้อย่อยจากการรีวิวที่ยังไม่แก้)
 
 ## สถาปัตยกรรม
 
 ### `mbot2_description/` (ament_cmake): โมเดล, world และ launch
 - `urdf/mbot2.urdf.xacro` คือไฟล์เดียวที่นิยามหุ่นทั้งตัว รวมเซนเซอร์และ Gazebo plugin โดยรับ arg `robot_namespace` เพื่อใส่ prefix ให้ทุก Gazebo topic
-- `launch/two_mbot2.launch.py`: ตำแหน่งเริ่มต้นของหุ่นอยู่ใน tuple `ROBOTS`; ส่งพารามิเตอร์ให้ `maze_solver` ของแต่ละตัว (`world_name`, `junction_color`, `goal_color`, spawn pose); controller แต่ละตัวเริ่มห่างกัน 8 วินาที; bridge สร้างจากฟังก์ชัน `bridge_arguments()` (`mbot1`/`mbot2` ใช้ bridge ตัวหนึ่ง ส่วน `mbot3` แยกอีกตัวตามเงื่อนไข)
-- **ชื่อ world ถูกเขียนตายตัวไว้หลายที่** ถ้าเปลี่ยน world ต้องแก้ให้ครบ ได้แก่ `world_file`, topic `dynamic_pose/info` ใน `bridge_arguments` และพารามิเตอร์ `world_name` (ตอนนี้ launch หลายหุ่นใช้ `mbot2_seed7_maze`, หุ่นเดี่ยวใช้ `simple_branch_maze`)
+- `launch/two_mbot2.launch.py`: เลือกสนามด้วย `world:=` และจำนวนหุ่นด้วย `robot_count:=` (1–5); ตำแหน่งเริ่มต้นของหุ่นแต่ละสนามอยู่ใน `launch/world_profiles.py` (`spawns_for()` ตัดตามจำนวน); ส่งพารามิเตอร์ให้ `maze_solver` ของแต่ละตัว (`world_name`, `junction_color`, `goal_color`, spawn pose); controller แต่ละตัวเริ่มห่างกัน 8 วินาที (ตัวหน้าเริ่มก่อน); bridge ตัวเดียวสร้างจาก `bridge_arguments()` ครบทุกตัว
+- สนามแบบมีวงสร้างด้วย `scripts/generate_maze_world.py` (ใช้ `scripts/maze_gen.py` ซึ่งไม่ import ROS; เทสต์ที่ `test/test_maze_gen.py`) ห้ามแก้ `MapLoop1.sdf` ด้วยมือ ให้สร้างใหม่จาก seed ในหัวไฟล์ (เทสต์เช็คว่าไฟล์ตรงกับ seed); `scripts/record_team.py OUT.jsonl` บันทึก topic ทีมแล้วสรุปเวลาถึงเป้าหมายเป็น sim time
+- launch หลายหุ่นอ่านชื่อ world จาก `<world name>` ในไฟล์ `.sdf` เอง (`world_profiles.gazebo_world_name`) เพิ่มสนามใหม่ให้เพิ่ม entry ใน `PROFILES` (จุดวาง 5 จุด + `junction_match_radius`); หุ่นเดี่ยว (`gz_sim.launch.py`) ยังเขียน `simple_branch_maze` ตายตัว
 - สีบนพื้นแต่ละ world ไม่เหมือนกัน: `simple_branch_maze` ใช้แยก=เหลือง เป้าหมาย=เขียว (ค่าเริ่มต้นของ node) ส่วน `mbot2_seed7_maze` แยกเป็นเส้นดำล้วน (`junction_color: 'black'`: หุ่นหยุดเมื่อตัวนอกเห็นเส้น แล้วหมุนสแกนหากิ่ง) เป้าหมาย=พื้นที่สีแดง 0.30×0.90 ม. ที่หุ่นทุกตัวต้องเข้าไปจอด (ตั้งผ่าน launch) เส้นทางเป็นสีดำ และกล่องเริ่มต้นเป็นสีน้ำเงิน
 
 ### `mbot2_control/` (ament_python): ตัวควบคุม
-- `maze_solver.py` (~1400 บรรทัด) คือ node หนึ่งตัวต่อหุ่น ใช้ state machine ที่ `tick()` ทำงานที่ 10 Hz สถานะต่างๆ เป็นค่าคงที่แบบ string ที่หัวไฟล์ (`SEARCH`, `FOLLOW`, `APPROACH_JUNCTION`, `TURNING`, `RETURNING`, `YIELDING*`, `GOAL_REACHED` …) ค่าที่ใช้ปรับจูนเป็นค่าคงที่ตัวพิมพ์ใหญ่อยู่ด้านบนไฟล์ หุ่นเดินตามเส้นดำ ตรวจทางแยกด้วยสีแยก แล้วเก็บ breadcrumb stack ไว้ในเครื่องตัวเอง (`self.junctions`) เพื่อย้อนกลับเมื่อเจอทางตัน คล้ายแนวคิด Trémaux
-- `team_coordinator.py` คือ node กลางตัวเดียว ตรรกะการตัดสินใจทั้งหมดอยู่ในคลาส `TeamLedger` ซึ่ง**ไม่มี import ของ ROS** เพื่อให้ unit test ได้ ส่วน `TeamCoordinator` เป็นแค่ ROS wrapper บางๆ
+- `maze_solver.py` คือ node หนึ่งตัวต่อหุ่น โค้ดแยกเป็น mixin ใน `solver_parts/` (`control_loop.py` = state machine ที่ทำงาน 10 Hz, `junction_mapping.py`, `line_navigation.py`, `team_motion.py`) สถานะและค่าที่ใช้ปรับจูนอยู่ใน `solver_parts/config.py` (`SEARCH`, `FOLLOW`, `APPROACH_JUNCTION`, `TURNING`, `RETURNING`, `YIELDING*`, `GOAL_REACHED` …) หุ่นเดินตามเส้นดำ ตรวจทางแยกด้วยสีแยก แล้วเก็บ breadcrumb stack ไว้ในเครื่องตัวเอง (`self.junctions`) เพื่อย้อนกลับเมื่อเจอทางตัน คล้ายแนวคิด Trémaux
+- `team_coordinator.py` คือ node กลางตัวเดียว ตรรกะการตัดสินใจทั้งหมดอยู่ในคลาส `TeamLedger` ที่ประกอบจาก mixin ใน `coordinator_parts/` (`map_assignments`, `branch_routes`, `encounters`, `goal_state`, `goal_plan`) ซึ่ง**ไม่มี import ของ ROS** เพื่อให้ unit test ได้ ส่วน `TeamCoordinator` เป็นแค่ ROS wrapper บางๆ (ไฟล์ใน `coordinator_parts/` ห้าม import rclpy)
 - `modules/sensors/` (`QuadRGBArray`, `UltrasonicSensor`) และ `modules/utils/encoder.py` เป็นตัวห่อ subscriber ที่ `maze_solver` สร้างขึ้นมาใช้
 - เมื่อเพิ่ม node ใหม่ ต้องเพิ่ม entry point ใน `setup.py` → `console_scripts`
 
 ### โปรโตคอลของทีม (JSON ใน `std_msgs/String`)
-- หุ่น → `/maze_team/report` มี field `type` เป็น `POSE` | `BRANCH_REQUEST` | `BLOCKED` | `RETRY_BRANCH` | `CANCEL_BRANCH` | `GOAL`
+- หุ่น → `/maze_team/report` มี field `type` เป็น `POSE` | `NODE` | `BRANCH_REQUEST` | `BLOCKED` | `RETRY_BRANCH` | `CANCEL_BRANCH` | `RELEASE_BRANCH` | `ROUTE_STEP` | `GOAL` (และ `HEAD_ON`/`HIDDEN` เมื่อเปิด `head_on_hiding`)
 - coordinator → `/maze_team/decision` (กิ่งที่เลือกให้แต่ละ `request_id`) และ `/maze_team/state` (snapshot ทุก 0.5 วินาที: robots, junctions, goal) ทั้งสอง topic ใช้ QoS แบบ RELIABLE + TRANSIENT_LOCAL ฝั่ง subscriber ต้องตั้ง QoS ให้ตรงกัน
-- ทางแยกแยกด้วยตำแหน่ง (`MATCH_RADIUS_M` = 1 m) และกิ่งแบ่งเป็น 4 ทิศ 90° (`direction_key`) ซึ่งเหมาะกับ maze ที่ทุกกิ่งตั้งฉากกัน
+- ทางแยกแยกด้วยตำแหน่ง (`junction_match_radius` ตั้งต่อสนามใน `world_profiles.py`: Map1 = 0.2 ม., seed7 = 0.25 ม.; ค่าเริ่มต้นของ node 1 ม.) และกิ่งแบ่งเป็น 4 ทิศ 90° (`direction_key`) ซึ่งเหมาะกับ maze ที่ทุกกิ่งตั้งฉากกัน จุด `DEAD_END` ไม่ถูกรวมกับจุดชนิดอื่น
+- หลังเจอเป้าหมาย: หุ่นทุกตัวสำรวจหาทางลัด `shortcut_explore_seconds` (20 วินาที ตามนาฬิกา ROS ของตัวกลาง: launch ตั้ง `use_sim_time` จึงเป็น sim time) แล้วตัวกลางวางเส้นทางสั้นที่สุดบนแผนที่รวมให้แต่ละตัว (`goal_plans` ใน `/maze_team/state`) หุ่นเดินตามโดยไม่ถามที่แยก และส่ง `ROUTE_STEP` ทุกจุดที่ผ่าน; แยกที่ไม่อยู่ในแผนแต่จุดถัดไปอยู่ตรงหน้าจะวิ่งผ่านไม่สแกน (`_pass_unplanned_node`)
+- Map1/Map2/Map1_Walled เป็นเขาวงกตแบบต้นไม้ (ไม่มีวง) ระหว่างสองจุดมีทางเดียว ส่วน `MapLoop1` มีวง 7 จุด (โค้ดยังรองรับวงไม่ครบ จนกว่าจะจบช่วง 4 ของ `docs/superpowers/specs/2026-12-06-fast-swarm-loop-maze-design.md`)
 - ถ้า coordinator ไม่ทำงาน หุ่นจะหยุดรอที่ทางแยก ไม่เดาทางเอง หุ่นที่เจอกันบนเส้นแคบจะหลีกทางให้กันผ่าน state `YIELD_*` (ใช้ตำแหน่งเพื่อนจาก `/maze_team/state`)
+- **สวนกันบนเส้นเดียวแล้วใครกลับตัว** (`_should_turn_back` ใน `solver_parts/team_motion.py`) ตัดสินตามลำดับ: `dead_end_behind` (ตัวที่เพิ่งออกจากทางตันห้ามกลับตัว ตัวอื่นต้องกลับให้) → `blocked_behind` → `returning` → ลำดับ `route_order` POSE ของหุ่นมี field `dead_end_behind` และ `backing_out` (ขอให้ตัวข้างหลังกลับตัวก่อน 1.5 วินาที ต่อกันเป็นทอดได้) ซึ่ง coordinator ส่งต่อใน `/maze_team/state`
+- "อยู่บนเส้นเดียวกัน" นับเมื่อห่างด้านข้างไม่เกิน `SAME_LINE_LATERAL_M` = 0.20 ม. (เส้นขนานของ MapLoop1 ห่าง 0.40 ม. ห้ามตั้งค่านี้เกินครึ่งหนึ่งของระยะนั้น ไม่งั้นหุ่นบนเส้นข้างๆ ถูกนับเป็นสวนกันแล้วเกิด deadlock)
 - รายละเอียดพฤติกรรมและผลทดสอบดูที่ `mbot2_control/MULTI_ROBOT.md`
 
 ### Topics ของหุ่นแต่ละตัว (อยู่ใต้ `/<robot>/`)
@@ -79,6 +111,10 @@ cd ~/ros2_ws/src/mbot2_control && python3 -m pytest test/test_team_coordinator.p
 3. `<camera>` ใน Fortress ต้องตั้ง `<clip><far>` ≥ 0.1 ถ้าตั้งต่ำกว่านี้ SDF ทั้งไฟล์จะ parse ไม่ผ่านและ spawn หุ่นไม่ได้ (Quad RGB ตั้งไว้ที่ 0.15)
 4. `<include><uri>` แบบ relative ใน world จะเทียบกับ CWD ไม่ใช่ตำแหน่งไฟล์ world แก้โดยให้ launch ตั้ง `SDF_PATH` ชี้ไป `worlds/` ก่อน include gz_sim
 5. segment ของชื่อ topic ห้ามขึ้นต้นด้วยตัวเลข (`/quad_rgb/1/image` ผิด) ฝั่ง `ros_gz_bridge` จะขึ้นแค่ `WARN: Failed to create a bridge` ซึ่งดูไม่เหมือน error ต้องอ่าน WARN ด้วยทุกครั้ง
+6. ซิมที่ปิดไม่สะอาดทิ้ง `ign gazebo` ค้างไว้ แล้วรอบถัดไปใช้โลกและหุ่นชื่อเดียวกัน ทำให้ `/clock` และเซนเซอร์ปนกัน ผลรอบนั้นใช้ไม่ได้ ก่อนและหลังรันซิมทุกครั้งต้องเช็ค `ps aux | grep '[i]gn gazebo'` ว่าว่าง
+7. Fortress ส่ง `joint_states` ทุก step ฟิสิกส์ (~650 ข้อความ/วินาที/หุ่น) แก้ด้วยการไม่ subscribe ใน `maze_solver` (`use_wheel_encoder:=false`) ไม่ใช่การลด rate ที่ฝั่ง Gazebo (JointStatePublisher ใน Fortress ไม่มี `update_rate`)
+8. อย่าสั่ง `pkill` แบบ inline ในคำสั่งเดียวกับที่รัน launch ต่อ: pattern อาจฆ่า shell ตัวเอง (exit code 9) ให้แยกเป็นสคริปต์ปิดซิม
+9. อย่าเดาว่า "หุ่นหยุดนิ่งทั้งทีม" คือบั๊กเดียว: ดูใน `team.jsonl` ว่าแต่ละตัวอยู่ state อะไร ไล่ลำดับเหตุการณ์ก่อน (เคสจริง `run_p8` เป็นห่วงโซ่ของ 4 สาเหตุ ดู `TestSim.md` ของ 8 ธ.ค. รอบ 1)
 
 ## เกี่ยวกับผู้ใช้
 ผู้ใช้เป็นมือใหม่ ให้อธิบายเป็นภาษาไทยทีละขั้นโดยไม่ข้ามขั้นตอน และเตือนเรื่อง `source install/setup.bash` ที่ต้องรันในทุกเทอร์มินัลใหม่

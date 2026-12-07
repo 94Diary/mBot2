@@ -9,7 +9,7 @@ APPROACH_SPEED = 0.20
 RETURN_SPEED = 0.50
 JUNCTION_RETURN_SPEED = 0.20
 SEARCH_SPEED = 0.18
-SEARCH_MAX_M = 0.45  # enough to leave the blue start area and reach the line
+SEARCH_MAX_M = 1.0   # enough to leave the blue start area and reach the line (5th robot on Map2)
 REVERSE_SPEED = 0.22
 REVERSE_SECONDS = 1.5
 OBSTACLE_STOP_DISTANCE_M = 0.25
@@ -28,7 +28,6 @@ GOAL_PARK_ENTRY_M = 0.15  # drive at least this far in before a missing line mea
 TURN_GAIN = 0.5
 MAX_TURN = 0.5
 LINE_CORRECTION_SPEED = 0.18
-OFF_CENTRE_SPEED = 0.35  # one inner sensor on the line, no outer: barely off centre
 LINE_CORRECTION_GAIN = 0.65
 LINE_CORRECTION_MAX_TURN = 1.2
 ROTATE_SPEED = 1.2  # ~7 deg per 10 Hz tick: still lands inside the ±4 deg turn window
@@ -49,14 +48,19 @@ ANCHOR_TRAVEL_SPEED = 0.10
 ANCHOR_TURN_SPEED = 0.65
 ANCHOR_SWEEP_RAD = 0.65
 INNER_CONFIRM_TICKS = 2        # สองตัวในต้องเห็นดำติดต่อกันก่อนวิ่งปกติ
-# After a turn the heading is known: one inner sensor on the line (no outer)
-# is enough to leave ALIGN_LINE when the robot faces within this of it. In
-# Gazebo both inner sensors see a 2.5 cm line together only ~1/3 of the time.
-ALIGN_HEADING_TOLERANCE_RAD = 0.25
 # Drive-over: a side counts as an arm when the outer sensor saw it this many
 # times together with both inner sensors (MapLoop1 shadow run: every side
 # with >= 2 was a real arm; the two false ones had 0).
 DRIVEOVER_MIN_STRONG = 2
+# Planned-route turn: move the pivot from the hit to the mapped node, at most
+# this far (the hit is matched to a route node within 0.15 m).
+ROUTE_PIVOT_SHIFT_MAX_M = 0.15
+# Goal route: a junction the plan does not list is crossed straight without
+# scanning when the next planned node is at least this far straight ahead
+# (closer than that it may be the planned node itself: scan as before) and
+# at most this far to the side (parallel MapLoop1 lines are 0.40 m apart).
+ROUTE_UNPLANNED_MIN_AHEAD_M = 0.30
+ROUTE_UNPLANNED_LATERAL_M = 0.12
 SIGNAL_STALE_SECONDS = 2.0     # ข้อมูลหายจริงจึงพักคำสั่งขับ และกลับมาทำต่อเมื่อข้อมูลมา
 SEARCH_LOG_SECONDS = 10.0
 JUNCTION_PAUSE_SECONDS = 1.0
@@ -87,6 +91,13 @@ START_GATE_TIMEOUT_SECONDS = 60.0  # wall clock: the sim runs at ~1/3 speed
 CLEAR_AHEAD_M = 0.40            # stop for a teammate this close in front
 CLEAR_SIDE_M = 0.25
 PEER_WAIT_TURN_BACK_SECONDS = 15.0  # stuck behind a teammate: go elsewhere
+BACK_OUT_SIGNAL_SECONDS = 1.5   # POSE keeps asking the robot behind to turn first
+# A teammate counts as on our line (ahead, behind, head-on) only this close
+# sideways: half the 0.40 m line spacing. At 0.32 m, run_p8 took a robot on the
+# parallel line 0.40 m away for head-on; the explorer turned back halfway down
+# its arm, the arm stayed unknown and every robot was sent back to it.
+SAME_LINE_LATERAL_M = 0.20
+DEAD_END_CLEAR_AT_JUNCTION_M = 0.15  # back at a junction: the dead end is no longer behind
 HOLD_TIMEOUT_SECONDS = 60.0     # wall clock: the sim runs at ~1/3 speed
 HIDE_DEPTH_M = 0.25             # wheels this far into the hiding branch
 

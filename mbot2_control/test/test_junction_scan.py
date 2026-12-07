@@ -368,25 +368,48 @@ class BlackJunctionScanTest(unittest.TestCase):
                    and self.node.pose[1] > 0.2)
         self.assertTrue(self.node.returning)
 
-    def test_missed_junction_while_returning_asks_as_return(self):
-        # Returning from a dead end (behind, -x) and meeting an unsaved T.
+    def test_junction_met_while_returning_is_asked_like_the_way_out(self):
+        # Returning from a dead end (behind, -x) and meeting a T: with a team
+        # it is asked about as seen now, not as this robot once passed it.
         self.use_team()
         self.node.returning = True
         self.drive([INBOUND, STRAIGHT, LEFT], state=maze_solver.RETURNING,
                    until=lambda: self.node.state == maze_solver.JUNCTION_PAUSE)
+        self.assertFalse(self.node.returning)
+        choices = self.branch_requests()[-1]['choices']
+        self.assertEqual(['straight', 'left', 'back'], [c['name'] for c in choices])
+        # Axle stops up to 2 cm short of the hit point, so the arm is seen
+        # nearer 75° than 90°; the team still files it under the 90° sector.
+        self.assertAlmostEqual(math.pi / 2, choices[1]['heading'], delta=0.35)
+        self.assertAlmostEqual(0.0, maze_solver.angle_difference(
+            choices[2]['heading'], math.pi), delta=0.1)
+
+    def test_return_with_a_team_ignores_its_own_junction_list(self):
+        # This robot's list says nothing is open at x=0.5 (stale or wrong);
+        # the team map knows west, east and north arms there.
+        self.use_team()
+        self.team_node('JUNCTION', math.pi, 0.0, math.pi / 2)
+        self.node.junctions = [{
+            'id': 1, 'position': (0.5, 0.0), 'world_position': (0.5, 0.0),
+            'heading': math.pi, 'world_heading': math.pi,
+            'left_open': False, 'right_open': False, 'straight_open': False}]
+        self.node.returning = True
+        self.drive([INBOUND, STRAIGHT, LEFT], state=maze_solver.RETURNING,
+                   until=lambda: self.node.state in (
+                       maze_solver.JUNCTION_PAUSE, maze_solver.TURNING))
+        self.assertLess(self.scan_rotation, 0.1)  # known to the team: no sweep
+        names = {c['name'] for c in self.branch_requests()[-1]['choices']}
+        self.assertEqual({'straight', 'left', 'back'}, names)
+
+    def test_solo_return_still_uses_its_own_junction_list(self):
+        # No team: the robot alone backtracks by its own list (Trémaux).
+        self.node.returning = True
+        self.drive([INBOUND, STRAIGHT, LEFT], state=maze_solver.RETURNING,
+                   until=lambda: self.node.state == maze_solver.TURNING
+                   and self.node.turn_kind == 'BRANCH')
         node = self.node.junctions[-1]
         self.assertAlmostEqual(0.0, maze_solver.angle_difference(
             node['heading'], math.pi), delta=0.1)  # stored as the outward pass
-        self.assertFalse(node['straight_open'])  # the arm it came back from
-        choices = self.branch_requests()[-1]['choices']
-        new = [c for c in choices if not c['fallback']]
-        self.assertEqual(['straight', 'left'], [c['name'] for c in new])
-        # Axle stops up to 2 cm short of the hit point, so the arm is seen
-        # nearer 75° than 90°; the team still files it under the 90° sector.
-        self.assertAlmostEqual(math.pi / 2, new[1]['heading'], delta=0.35)
-        home = [c for c in choices if c['fallback']]
-        self.assertAlmostEqual(0.0, maze_solver.angle_difference(
-            home[0]['heading'], math.pi), delta=0.1)
 
     def test_return_pivots_where_the_scan_pivoted(self):
         self.node.driveover_junctions = False  # the sweep pivot itself
@@ -456,6 +479,27 @@ class BlackJunctionScanTest(unittest.TestCase):
         self.assertIsNone(self.node._head_on_peer())
         self.peer(0.6, math.pi, maze_solver.RETURNING)
         self.assertIsNotNone(self.node._head_on_peer())
+
+    def test_teammate_on_parallel_line_is_not_head_on(self):
+        # run_p8: mbot2 halfway down an arm turned back for mbot1 on the line
+        # 0.40 m beside it, so that arm was never explored.
+        self.use_team()
+        self.node.team_peers = {'mbot0': {
+            'x': 0.8, 'y': 0.30, 'heading': math.pi, 'state': maze_solver.FOLLOW,
+            'route_order': 0}}
+        self.assertIsNone(self.node._head_on_peer())
+        self.node.team_peers['mbot0']['x'] = -0.3  # nor a tail that blocks a turn
+        self.node.team_peers['mbot0']['heading'] = 0.0
+        self.assertFalse(self.node._peer_behind_close())
+
+    def test_head_on_still_seen_while_squaring_up_after_a_turn(self):
+        # 14 deg off our own line: the teammate's heading shows it is on it.
+        self.use_team()
+        self.node._update_pose(0.0, 0.0, 0.25)
+        self.node.team_peers = {'mbot0': {
+            'x': 1.0, 'y': 0.0, 'heading': math.pi, 'state': maze_solver.FOLLOW,
+            'route_order': 0}}
+        self.assertEqual('mbot0', self.node._head_on_peer()[0])
 
     def test_peer_waiting_at_junction_after_scan_is_not_head_on(self):
         # The sweep ends at -130 deg; the robot then waits there for the team.
@@ -772,31 +816,25 @@ class BlackJunctionScanTest(unittest.TestCase):
         self.drive([INBOUND, STRAIGHT, LEFT], until=lambda: bool(self.node.junctions))
         self.assertGreater(self.scan_rotation, math.radians(120))
 
-    # ALIGN_LINE after a turn: a 1.8 cm line never has both inner sensors
-    # (at +-1 cm) on black at once, like a 2.5 cm line most of the time in Gazebo.
+    # ALIGN_LINE: a 1.8 cm line never has both inner sensors (at +-1 cm) on
+    # black at once. One inner sensor is not enough, even right after a turn:
+    # leaving early sent 3-robot MapLoop1 runs off the line and into false
+    # junction scans far more often (15-39 per run against 0-1).
 
-    def align_on_narrow_line(self, heading_hint, yaw=0.0, ticks=30):
+    def test_align_needs_both_inner_sensors_even_after_a_turn(self):
         patcher = mock.patch(f'{__name__}.HALF_LINE', 0.009)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.node._update_pose(0.0, 0.006, yaw)
+        self.node._update_pose(0.0, 0.006, 0.0)
         self.robot = FloorHarness(self.node, [(-1.0, 0.0, 2.0, 0.0)], self.clock)
+        self.node.turn_target = 0.0
         self.node.line_search_after = maze_solver.FOLLOW
         self.node._change_state(maze_solver.ALIGN_LINE)
-        self.node.align_heading = heading_hint
         self.node.align_last_black_at = self.clock[0]
-        for _ in range(ticks):
+        for _ in range(30):
             if self.node.state != maze_solver.ALIGN_LINE:
                 break
             self.robot.tick()
-
-    def test_align_after_turn_leaves_with_one_inner_sensor(self):
-        self.align_on_narrow_line(heading_hint=0.0)
-        self.assertEqual(maze_solver.FOLLOW, self.node.state)
-        self.assertIsNone(self.node.align_heading)
-
-    def test_align_without_known_heading_needs_both_inner_sensors(self):
-        self.align_on_narrow_line(heading_hint=None)
         self.assertEqual(maze_solver.ALIGN_LINE, self.node.state)
 
     def follow_speed(self, black):
@@ -807,17 +845,118 @@ class BlackJunctionScanTest(unittest.TestCase):
         self.node._follow_line(cmd, maze_solver.FORWARD_SPEED)
         return cmd.linear.x
 
-    def test_one_inner_sensor_on_line_keeps_a_brisk_speed(self):
+    def test_off_centre_slows_to_correction_speed(self):
+        # 0.35 m/s with one inner sensor on black lost the line in 3-robot runs.
         self.assertAlmostEqual(maze_solver.FORWARD_SPEED,
                                self.follow_speed([False, True, True, False]))
-        for black in ([False, True, False, False], [False, False, True, False]):
-            self.assertAlmostEqual(0.35, self.follow_speed(black))
-        for black in ([True, True, False, False], [False, False, True, True]):
-            self.assertAlmostEqual(0.18, self.follow_speed(black))  # near the edge
+        for black in ([False, True, False, False], [False, False, True, False],
+                      [True, True, False, False], [False, False, True, True]):
+            self.assertAlmostEqual(0.18, self.follow_speed(black))
 
-    def test_align_off_heading_needs_both_inner_sensors(self):
-        self.align_on_narrow_line(heading_hint=0.6)
-        self.assertEqual(maze_solver.ALIGN_LINE, self.node.state)
+    def test_route_turn_pivots_on_the_node_after_an_early_hit(self):
+        # MapLoop1: a wobble touched an outer sensor ~11 cm before a planned
+        # corner; pivoting on that hit left the robot beside the new arm.
+        self.use_team()
+        self.node.use_ground_truth = True
+        self.node._update_pose(0.30, 0.0, 0.0)
+        self.node.route_steps = [{'node': 7, 'x': 0.5, 'y': 0.0,
+                                  'heading': math.pi / 2, 'exit_dir': 1}]
+        self.node.goal_route_active = True
+        early, pivots, states = [], [], set()
+
+        def done():
+            if not early:  # sensor at x=0.385, the corner line is at 0.5
+                early.append(True)
+                self.node.outer_hit_position = self.node._sensor_position()
+                self.node.outer_hit_world = self.node._sensor_position()
+                self.node.outer_hit_sides = {'left'}
+            states.add(self.node.state)
+            if self.node.state == maze_solver.TURNING and not pivots:
+                pivots.append(self.node._axle_point(self.node.pose))
+            return (self.node.state == maze_solver.FOLLOW
+                    and self.node.pose[1] > 0.25)
+        self.drive([INBOUND, LEFT], until=done)
+        self.assertAlmostEqual(0.5, pivots[0][0], delta=0.025)
+        self.assertNotIn(maze_solver.LINE_LOST, states)
+        self.assertEqual(7, next(r for r in self.reports
+                                 if r.get('type') == 'ROUTE_STEP')['node'])
+
+    def test_skew_after_a_planned_turn_is_not_another_junction(self):
+        # MapLoop1, 3 robots: the escape distance set at the hit was used up
+        # by centring (~10 cm) and the pivot, so leaving the corner still
+        # skewed, the outer sensor touched the new arm's own line 3-9 cm out
+        # and the robot stopped to sweep a junction that is not there.
+        self.use_team()
+        self.node.use_ground_truth = True
+        self.node.route_steps = [{'node': 7, 'x': 0.5, 'y': 0.0,
+                                  'heading': math.pi / 2, 'exit_dir': 1}]
+        self.node.goal_route_active = True
+        kicked, after_turn = [], []
+
+        def done():
+            x, y, yaw = self.node.pose
+            turned = abs(maze_solver.angle_difference(yaw, math.pi / 2)) < 0.4
+            if turned and self.node.state == maze_solver.FOLLOW and not kicked:
+                kicked.append(True)  # just squared up: drift off the line
+                self.node._update_pose(x, y, math.pi / 2 - 0.25)
+            if kicked:
+                after_turn.append(self.node.state)
+            return kicked and self.node.state == maze_solver.FOLLOW and y > 0.35
+        self.drive([INBOUND, LEFT], until=done)
+        self.assertNotIn(maze_solver.JUNCTION_SCAN, after_turn)
+        self.assertNotIn(maze_solver.CENTERING, after_turn)
+
+    def test_route_crosses_an_unplanned_junction_when_next_node_is_ahead(self):
+        # MapLoop1 run_p11: the team map missed J49 between J37 and J40, so a
+        # robot on its goal route stopped to scan a junction the plan did
+        # not list. With the next planned node straight ahead it drives on.
+        self.use_team()
+        self.node.use_ground_truth = True
+        self.node.route_steps = [{'node': 9, 'x': 1.0, 'y': 0.0,
+                                  'heading': 0.0, 'exit_dir': 0}]
+        self.node.goal_route_active = True
+        states = set()
+
+        def done():
+            states.add(self.node.state)
+            return self.node.state == maze_solver.FOLLOW and self.node.pose[0] > 0.75
+        self.drive([INBOUND, STRAIGHT, LEFT, RIGHT], until=done)
+        self.assertNotIn(maze_solver.JUNCTION_SCAN, states)
+        self.assertNotIn(maze_solver.CENTERING, states)
+        self.assertEqual([], self.branch_requests())
+        self.assertEqual(1, len(self.node.route_steps))  # J9 is still ahead
+
+    def test_route_scans_an_unplanned_junction_when_next_node_is_aside(self):
+        # The next planned node is off to the side: the line may turn here,
+        # so the robot stops and decides the junction as before.
+        self.use_team()
+        self.node.use_ground_truth = True
+        self.node.route_steps = [{'node': 9, 'x': 1.0, 'y': 0.5,
+                                  'heading': 0.0, 'exit_dir': 0}]
+        self.node.goal_route_active = True
+        self.drive([INBOUND, STRAIGHT, LEFT, RIGHT],
+                   until=lambda: self.node.state in (maze_solver.JUNCTION_SCAN,
+                                                     maze_solver.CENTERING,
+                                                     maze_solver.JUNCTION_PAUSE))
+
+    def test_turn_back_mid_corridor_keeps_junctions_armed(self):
+        self.node.distance_total = 5.0
+        self.node.trigger_resume_distance = 1.0  # last junction long behind
+        self.node._start_turn(math.pi, maze_solver.RETURNING, 'UTURN')
+        self.node._update_pose(0.0, 0.0, math.pi)
+        self.robot = FloorHarness(self.node, [(-1.0, 0.0, 1.0, 0.0)], self.clock)
+        self.robot.tick()
+        self.assertNotEqual(maze_solver.TURNING, self.node.state)
+        self.assertLessEqual(self.node.trigger_resume_distance, self.node.distance_total)
+
+    def test_arm_met_off_centre_is_still_a_junction(self):
+        # Only the outer and one inner sensor on black (a 'weak' hit): still
+        # a real junction, never filtered out as a wobble.
+        self.node.driveover_junctions = False
+        self.node._update_pose(0.5 - 0.085 - 0.05, 0.015, 0.0)
+        self.drive([INBOUND, STRAIGHT, RIGHT],
+                   until=lambda: bool(self.node.junctions))
+        self.assertTrue(self.node.junctions[-1]['right_open'])
 
     def test_known_node_needs_the_robot_at_the_node(self):
         self.use_team()
@@ -1243,6 +1382,101 @@ class BlackJunctionScanTest(unittest.TestCase):
                 'state': maze_solver.FOLLOW, 'route_order': 9, 'blocked_behind': True}}
             self.robot.tick()
         self.assertEqual(maze_solver.TURNING, self.node.state)
+
+    # MapLoop1, 3 robots (run_p8): mbot3 turned away from the wall of a
+    # dead-end arm and met mbot1 coming in with mbot2 on its tail. mbot3 was
+    # told to turn (the other had a robot behind), hit the wall, turned out,
+    # met mbot1 again: for 20 minutes, with mbot1 and mbot2 waiting on it.
+    def test_robot_leaving_dead_end_never_turns_back(self):
+        self.turn_back_setup()
+        self.node.dead_end_behind = True
+        self.node.team_route_order = 9  # would lose every other rule
+        for _ in range(5):
+            self.node.team_peers = {'mbot0': {
+                'x': self.node.pose[0] + 0.6, 'y': 0.0, 'heading': math.pi,
+                'state': maze_solver.RETURNING, 'route_order': 0, 'blocked_behind': True}}
+            self.robot.tick()
+        self.assertNotEqual(maze_solver.TURNING, self.node.state)
+
+    def test_turns_back_for_peer_leaving_dead_end(self):
+        self.turn_back_setup()
+        # Both on the way back and this robot has priority by order: only the
+        # dead end behind the teammate decides who turns.
+        self.node.returning = True
+        self.node._change_state(maze_solver.RETURNING)
+        self.node.team_route_order = 0
+        for _ in range(5):
+            self.node.team_peers = {'mbot0': {
+                'x': self.node.pose[0] + 0.6, 'y': 0.0, 'heading': math.pi,
+                'state': maze_solver.RETURNING, 'route_order': 9, 'returning': True,
+                'dead_end_behind': True}}
+            self.robot.tick()
+        self.assertEqual(maze_solver.TURNING, self.node.state)
+
+    def test_dead_end_robot_waits_instead_of_turning_back_on_timeout(self):
+        self.turn_back_setup()
+        self.node.dead_end_behind = True
+        self.node.ultrasonic.distance_m = 0.2
+        for _ in range(int(maze_solver.PEER_WAIT_TURN_BACK_SECONDS * 10) + 20):
+            self.node.team_peers = {'mbot0': {
+                'x': self.node.pose[0] + 0.3, 'y': 0.0, 'heading': math.pi,
+                'state': maze_solver.FOLLOW, 'route_order': 0, 'blocked_behind': True}}
+            self.robot.tick()
+        self.assertNotEqual(maze_solver.TURNING, self.node.state)
+
+    def test_blocked_robot_asks_the_one_behind_to_turn_first(self):
+        self.turn_back_setup()
+        for _ in range(10):
+            self.node.team_peers = {
+                'mbot0': {'x': self.node.pose[0] + 0.6, 'y': 0.0, 'heading': math.pi,
+                          'state': maze_solver.RETURNING, 'route_order': 0,
+                          'dead_end_behind': True},
+                'mbot9': {'x': self.node.pose[0] - 0.3, 'y': 0.0, 'heading': 0.0,
+                          'state': maze_solver.RETURNING, 'route_order': 9}}
+            self.robot.tick()
+        self.assertNotEqual(maze_solver.TURNING, self.node.state)
+        poses = [r for r in self.reports if r.get('type') == 'POSE']
+        self.assertTrue(poses[-1]['backing_out'])
+
+    def test_turns_back_for_teammate_ahead_that_is_backing_out(self):
+        # On its way back too (returning), which alone never turned it round.
+        self.turn_back_setup()
+        self.node.returning = True
+        self.node._change_state(maze_solver.RETURNING)
+        for _ in range(3):
+            self.node.team_peers = {'mbot0': {
+                'x': self.node.pose[0] + 0.4, 'y': 0.0, 'heading': 0.0,
+                'state': maze_solver.RETURNING, 'route_order': 0, 'returning': True,
+                'backing_out': True}}
+            self.robot.tick()
+            if self.node.state == maze_solver.TURNING:
+                break
+        self.assertEqual(maze_solver.TURNING, self.node.state)
+
+    def test_teammate_ahead_backing_out_toward_us_is_not_a_reason_to_turn(self):
+        # Facing us it is turning away from someone else, not waiting on us.
+        self.use_team()
+        self.node.team_peers = {'mbot0': {
+            'x': 0.4, 'y': 0.0, 'heading': math.pi, 'state': maze_solver.RETURNING,
+            'route_order': 0, 'backing_out': True}}
+        self.assertIsNone(self.node._backing_out_peer_ahead())
+
+    def test_dead_end_flag_set_at_the_wall_and_cleared_at_a_junction(self):
+        self.use_team()
+        self.robot = FloorHarness(self.node, [(-1.0, 0.0, 1.0, 0.0)], self.clock)
+        self.node._change_state(maze_solver.FOLLOW)
+        self.node.ultrasonic.distance_m = 0.2
+        self.robot.tick()
+        self.assertTrue(self.node.dead_end_behind)
+        self.assertEqual('UTURN', self.node.turn_kind)
+        self.node.team_nodes = [{'id': 4, 'kind': 'CORNER', 'x': 0.0, 'y': 0.0,
+                                 'branches': {}}]
+        self.node._update_dead_end_behind()
+        self.assertTrue(self.node.dead_end_behind)  # a corner gives no room
+        self.node.team_nodes = [{'id': 5, 'kind': 'JUNCTION', 'x': 0.05, 'y': 0.0,
+                                 'branches': {}}]
+        self.node._update_dead_end_behind()
+        self.assertFalse(self.node.dead_end_behind)
 
     def test_wall_with_teammate_behind_turns_without_reversing(self):
         self.use_team()

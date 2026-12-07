@@ -342,15 +342,24 @@ class TeamFrontierTest(unittest.TestCase):
         self.assertEqual('GOAL_ROUTE', orders[0]['type'])
 
     def test_goal_route_keeps_going_when_ahead_is_shorter(self):
-        p, g = self.goal_map()
-        n, g2 = self.node(0.5, 0), self.node(0.5, 0.3)
+        # P(0,0) -east- N(0.5,0) -north- G(0.5,0.5); mbot1 just short of N.
+        p, n, g = self.node(0, 0), self.node(0.5, 0), self.node(0.5, 0.5, 'GOAL')
         self.join(p, EAST, n, WEST)
-        self.join(n, NORTH, g2, SOUTH)
-        self.join(g2, NORTH, g, EAST)
-        # Robot near N: ahead 0.05 + 0.3 + 0.86 m beats back 0.45 + 1.0 m.
+        self.join(n, NORTH, g, SOUTH)
+        self.ledger.goal = {'robot': 'mbot2', 'x': 0.5, 'y': 0.5}
+        self.ledger.trails['mbot1'] = (p['id'], EAST)
+        # Along the lines: ahead 0.05 + 0.5 m beats back 0.45 + 0.5 + 0.5 m.
         self.ledger.update_pose({'robot': 'mbot1', 'x': 0.45, 'y': 0.0}, 10.0)
         orders = self.ledger.goal_routes(10.0)
         self.assertFalse(self.route_for('mbot1', orders)['turn_back'])
+
+    def test_route_length_is_measured_along_the_lines(self):
+        # A link that turns at an unreported corner: (0,0) -> (1,1) is 2 m
+        # of line, not 1.41 m straight across.
+        a, b = self.node(0, 0), self.node(1, 1)
+        self.join(a, NORTH, b, WEST)
+        self.assertAlmostEqual(
+            2.0, self.ledger._graph_distances([a['id']], 'mbot1', 10.0)[b['id']])
 
     def test_goal_routes_skip_finder_and_returning(self):
         self.goal_map()
@@ -386,6 +395,84 @@ class TeamFrontierTest(unittest.TestCase):
         self.assertEqual(NORTH, first['direction'])
         self.assertEqual(EAST, second['direction'])
         self.assertEqual('TOWARD_UNEXPLORED', second['reason'])
+
+    def retry(self, robot, node, key, rid):
+        self.ledger.retry_branch({'robot': robot, 'request_id': rid,
+                                  'junction_id': node['id'], 'direction': key})
+
+    def test_arm_nobody_can_drive_onto_stops_being_work(self):
+        # MapLoop1 run_p12: one scan saw a west arm at corner J18 that is not
+        # there; all three robots were sent across the maze to it 5 times.
+        a = self.node(0, 0)
+        self.arm(a, WEST)
+        self.retry('mbot1', a, WEST, 'r1')
+        self.assertTrue(self.ledger._is_task(a, WEST, 'mbot2', 10.0))  # one miss: may be bad luck
+        self.retry('mbot2', a, WEST, 'r2')
+        self.assertEqual('BLOCKED', a['branches'][WEST]['status'])
+        self.assertFalse(self.ledger._is_task(a, WEST, 'mbot3', 10.0))
+        self.assertFalse(self.ledger._unfinished(a))
+
+    def test_false_arm_reopens_when_a_robot_arrives_through_it(self):
+        a, b = self.node(0, 0), self.node(-1, 0)
+        self.arm(a, WEST)
+        self.retry('mbot1', a, WEST, 'r1')
+        self.retry('mbot1', a, WEST, 'r2')
+        self.assertEqual('BLOCKED', a['branches'][WEST]['status'])
+        self.ledger.trails['mbot2'] = (b['id'], EAST)
+        self.ledger._link('mbot2', a, 0.0)  # mbot2 drove b -> a heading east
+        self.assertEqual('OPEN', a['branches'][WEST]['status'])
+        self.assertEqual(b['id'], a['branches'][WEST]['leads_to']['node'])
+
+    def test_dead_end_mark_moves_past_a_junction_found_on_the_way_back(self):
+        # MapLoop1 run_p12: mbot1 drove north from J40 past J43 unseen, hit
+        # the dead end (J40/1 BLOCKED), found J43 on the way back and turned
+        # into the goal. J40/1 stayed BLOCKED: nobody had a route to the goal.
+        j40 = self.node(0, 0)
+        self.arm(j40, NORTH)
+        dead = self.node(0, 0.94, 'DEAD_END')
+        self.join(j40, NORTH, dead, SOUTH)
+        j40['branches'][NORTH]['status'] = 'BLOCKED'
+        self.ledger.trails['mbot1'] = (dead['id'], SOUTH)
+        j43 = self.node(0, 0.41)
+        self.ledger._link('mbot1', j43, -math.pi / 2)  # reached heading south
+        self.assertEqual(j43['id'], j40['branches'][NORTH]['leads_to']['node'])
+        self.assertEqual('OPEN', j40['branches'][NORTH]['status'])
+        self.assertEqual('BLOCKED', j43['branches'][NORTH]['status'])
+        self.assertIn(j43['id'], self.ledger._graph_distances([j40['id']], 'mbot2', 10.0))
+
+    def test_crossed_assignments_are_swapped(self):
+        # MapLoop1 run_p11: mbot1 kept a task at the far end while mbot3,
+        # standing next to it, was sent across the maze to mbot1's side.
+        a, b = self.node(0, 0), self.node(4, 0)
+        self.join(a, EAST, b, WEST)
+        self.arm(a, NORTH)
+        self.arm(b, NORTH)
+        self.ledger.trails['mbot1'] = (b['id'], WEST)
+        self.ledger.trails['mbot2'] = (a['id'], EAST)
+        self.ledger.update_pose({'robot': 'mbot1', 'x': 3.8, 'y': 0.0}, 10.0)
+        self.ledger.update_pose({'robot': 'mbot2', 'x': 0.2, 'y': 0.0}, 10.0)
+        self.ledger.assignments = {
+            'mbot1': {'junction_id': a['id'], 'direction': NORTH},
+            'mbot2': {'junction_id': b['id'], 'direction': NORTH}}
+        self.ledger._update_assignments(10.0)
+        self.assertEqual({'mbot1': {'junction_id': b['id'], 'direction': NORTH},
+                          'mbot2': {'junction_id': a['id'], 'direction': NORTH}},
+                         self.ledger.assignments)
+
+    def test_assignments_are_not_swapped_for_a_small_gain(self):
+        a, b = self.node(0, 0), self.node(4, 0)
+        self.join(a, EAST, b, WEST)
+        self.arm(a, NORTH)
+        self.arm(b, NORTH)
+        self.ledger.trails['mbot1'] = (a['id'], EAST)
+        self.ledger.trails['mbot2'] = (a['id'], EAST)
+        self.ledger.update_pose({'robot': 'mbot1', 'x': 2.1, 'y': 0.0}, 10.0)
+        self.ledger.update_pose({'robot': 'mbot2', 'x': 1.9, 'y': 0.0}, 10.0)
+        crossed = {'mbot1': {'junction_id': a['id'], 'direction': NORTH},
+                   'mbot2': {'junction_id': b['id'], 'direction': NORTH}}
+        self.ledger.assignments = {k: dict(v) for k, v in crossed.items()}
+        self.ledger._update_assignments(10.0)
+        self.assertEqual(crossed, self.ledger.assignments)  # 0.4 m < 0.5 m margin
 
     # Phase 2: fallback work on arms with an unknown far end ---------------
 
@@ -459,6 +546,88 @@ class TeamFrontierTest(unittest.TestCase):
                 lost[field] = value
                 self.assertNotEqual('TOWARD_UNKNOWN_END',
                                     self.ask('mbot1', j2, 0.0, [WEST, EAST])['reason'])
+
+    # Standby: idle robots wait beside the nearest unfinished junction -----
+
+    def chain(self, count):
+        """START at x=-1, then junctions at x=0..count-1 joined west-east."""
+        self.ledger.update_pose({'robot': 'mbot3', 'x': 9.0, 'y': 9.0}, 10.0)
+        nodes = [self.node(-1, 0, 'START')] + [self.node(i, 0) for i in range(count)]
+        for a, b in zip(nodes, nodes[1:]):
+            self.join(a, EAST, b, WEST)
+        return nodes[1:]
+
+    def explored_by(self, node, robot='mbot3'):
+        branch = self.arm(node, NORTH)
+        branch['owner'], branch['status'] = robot, 'CLAIMED'
+        return branch
+
+    def test_idle_heads_for_spot_beside_unfinished_junction(self):
+        a, b, c = self.chain(3)
+        self.explored_by(c)  # mbot3 is out in C's north arm
+        result = self.ask('mbot1', a, 0.0, [WEST, EAST])
+        self.assertEqual('TOWARD_STANDBY', result['reason'])
+        self.assertEqual(EAST, result['direction'])
+        # B is one junction short of C: wait there, not on C itself.
+        result = self.ask('mbot1', b, 0.0, [WEST, EAST])
+        self.assertEqual('WAIT_FOR_FRONTIER', result['reason'])
+        self.assertIsNone(result['choice'])
+        self.assertEqual((c['id'], b['id']), self.ledger.standby['mbot1'])
+
+    def test_idle_on_unfinished_junction_steps_aside(self):
+        _, b, c = self.chain(3)
+        self.explored_by(c)
+        result = self.ask('mbot1', c, 0.0, [WEST])
+        self.assertEqual('TOWARD_STANDBY', result['reason'])
+        self.assertEqual(WEST, result['direction'])
+        self.assertEqual((c['id'], b['id']), self.ledger.standby['mbot1'])
+
+    def test_second_idle_robot_takes_another_unfinished_junction(self):
+        a, b, c, d, e = self.chain(5)
+        self.explored_by(c)
+        self.explored_by(e)
+        self.ask('mbot2', a, 0.0, [WEST, EAST])
+        self.assertEqual((c['id'], b['id']), self.ledger.standby['mbot2'])
+        result = self.ask('mbot1', a, 0.0, [WEST, EAST])
+        self.assertEqual('TOWARD_STANDBY', result['reason'])
+        self.assertEqual((e['id'], d['id']), self.ledger.standby['mbot1'])
+
+    def test_nearest_by_mapped_route_not_straight_line(self):
+        # C is 1 m from A in a straight line, but its only neighbour is 3 m
+        # away by the mapped corridor; D (1.4 m away) has a neighbour 1 m
+        # away: wait beside D.
+        start = self.node(-1, 0, 'START')
+        a, near = self.node(0, 0), self.node(1, 0)
+        far = self.node(3, 0)
+        c = self.node(0, 1)
+        self.join(start, EAST, a, WEST)
+        self.join(a, EAST, near, WEST)
+        self.join(near, EAST, far, WEST)
+        corner = self.node(3, 1, 'CORNER')
+        self.join(far, NORTH, corner, SOUTH)
+        self.join(corner, WEST, c, EAST)
+        self.ledger.update_pose({'robot': 'mbot3', 'x': 9.0, 'y': 9.0}, 10.0)
+        self.explored_by(c)
+        d = self.node(1, -1)
+        self.join(near, SOUTH, d, NORTH)
+        branch = self.arm(d, EAST)
+        branch['owner'], branch['status'] = 'mbot3', 'CLAIMED'
+        self.ask('mbot1', a, 0.0, [WEST, EAST])
+        self.assertEqual(d['id'], self.ledger.standby['mbot1'][0])
+
+    def test_no_unfinished_junction_keeps_old_waiting_rule(self):
+        a, _, _ = self.chain(3)
+        result = self.ask('mbot1', a, 0.0, [WEST, EAST])
+        self.assertEqual('TOWARD_WAITING_JUNCTION', result['reason'])
+        self.assertNotIn('mbot1', self.ledger.standby)
+
+    def test_arrival_only_arm_is_not_unfinished(self):
+        # A robot came in by this arm; the link was not recorded. Not a
+        # corridor nobody knows, so nobody stands by for it.
+        a, _, c = self.chain(3)
+        self.arm(c, NORTH)['arrived_by'] = ['mbot2']
+        result = self.ask('mbot1', a, 0.0, [WEST, EAST])
+        self.assertNotEqual('TOWARD_STANDBY', result['reason'])
 
 
 if __name__ == '__main__':
