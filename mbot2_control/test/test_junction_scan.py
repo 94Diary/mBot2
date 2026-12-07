@@ -221,6 +221,7 @@ class BlackJunctionScanTest(unittest.TestCase):
             choices['back'], math.pi), delta=0.15)
 
     def test_cross_scans_both_sides_within_400_degrees(self):
+        self.node.driveover_junctions = False  # the sweep itself
         self.drive([INBOUND, STRAIGHT, LEFT, RIGHT],
                    until=lambda: bool(self.node.junctions))
         node = self.node.junctions[-1]
@@ -254,6 +255,7 @@ class BlackJunctionScanTest(unittest.TestCase):
             self.node.pose[2], math.pi / 2), delta=0.3)
 
     def test_false_trigger_keeps_following_the_line(self):
+        self.node.driveover_junctions = False  # a speck fools a drive-over
         speck = (0.5, 0.025, 0.5, 0.035)  # touches only the left outer sensor
         self.drive([INBOUND, STRAIGHT, speck],
                    until=self.back_on_line_after(x_min=0.75))
@@ -387,6 +389,7 @@ class BlackJunctionScanTest(unittest.TestCase):
             home[0]['heading'], math.pi), delta=0.1)
 
     def test_return_pivots_where_the_scan_pivoted(self):
+        self.node.driveover_junctions = False  # the sweep pivot itself
         # Outward straight into a walled dead end, back, then into the left arm.
         saved = (maze_solver.REVERSE_SECONDS, maze_solver.JUNCTION_PAUSE_SECONDS)
         maze_solver.REVERSE_SECONDS = maze_solver.JUNCTION_PAUSE_SECONDS = 0.0
@@ -625,6 +628,7 @@ class BlackJunctionScanTest(unittest.TestCase):
         self.assertAlmostEqual(0.5, corners[0]['x'], delta=0.03)
 
     def test_false_trigger_is_not_reported(self):
+        self.node.driveover_junctions = False  # a speck fools a drive-over
         self.use_team()
         speck = (0.5, 0.025, 0.5, 0.035)
         self.drive([INBOUND, STRAIGHT, speck],
@@ -686,6 +690,7 @@ class BlackJunctionScanTest(unittest.TestCase):
             self.node.pose[2], math.pi / 2), delta=0.3)
 
     def test_stale_team_map_scans(self):
+        self.node.driveover_junctions = False  # the sweep itself
         self.use_team()
         self.team_node('JUNCTION', math.pi, 0.0, math.pi / 2)
         self.drive([INBOUND, STRAIGHT, LEFT], team_state_age=2.0,
@@ -695,6 +700,7 @@ class BlackJunctionScanTest(unittest.TestCase):
     # Phase 3 shadow mode: what a drive-over would decide, next to the sweep.
 
     def test_driveover_guess_matches_scan_at_t_junction(self):
+        self.node.driveover_junctions = False  # shadow mode: sweep and compare
         self.drive([INBOUND, STRAIGHT, LEFT], until=lambda: bool(self.node.junctions))
         record = self.node.last_driveover
         self.assertEqual({'left', 'straight'}, record['guess'])
@@ -710,6 +716,7 @@ class BlackJunctionScanTest(unittest.TestCase):
         self.assertTrue(record['agree'])
 
     def test_driveover_guess_is_fooled_by_a_speck(self):
+        self.node.driveover_junctions = False  # shadow mode: sweep and compare
         # Known limit: one frame cannot tell a speck from an arm. The sweep
         # still decides; the record shows the disagreement for measuring.
         speck = (0.5, 0.025, 0.5, 0.035)
@@ -728,6 +735,73 @@ class BlackJunctionScanTest(unittest.TestCase):
     def test_no_driveover_record_at_a_line_end(self):
         self.drive([INBOUND], until=lambda: self.node.state == maze_solver.RETURNING)
         self.assertIsNone(self.node.last_driveover)
+
+    # Phase 3: drive-over instead of the sweep where the evidence is clear.
+
+    def test_t_junction_with_straight_arm_is_not_swept(self):
+        self.use_team()
+        self.drive([INBOUND, STRAIGHT, LEFT],
+                   until=lambda: self.node.state == maze_solver.JUNCTION_PAUSE)
+        self.assertLess(self.scan_rotation, 0.1)
+        choices = {c['name']: c['heading'] for c in self.branch_requests()[-1]['choices']}
+        self.assertEqual({'straight', 'left', 'back'}, set(choices))
+        self.assertAlmostEqual(math.pi / 2, choices['left'], delta=0.1)
+        self.assertIsNone(self.node.last_driveover['scan'])  # decided without a sweep
+
+    def test_cross_with_straight_arm_is_not_swept(self):
+        self.drive([INBOUND, STRAIGHT, LEFT, RIGHT], until=lambda: bool(self.node.junctions))
+        node = self.node.junctions[-1]
+        self.assertTrue(node['left_open'] and node['right_open'] and node['straight_open'])
+        self.assertLess(self.scan_rotation, 0.1)
+
+    def test_corner_sweep_stops_at_the_arm(self):
+        # Old sweep: out to 130 deg, then back about 40 deg to the arm.
+        self.drive([INBOUND, LEFT], until=self.back_on_line_after(y_min=0.2))
+        self.assertLess(self.scan_rotation, math.radians(110))
+        self.assertEqual({'left'}, self.node.last_driveover['scan'])
+        self.assertAlmostEqual(0.0, maze_solver.angle_difference(
+            self.node.pose[2], math.pi / 2), delta=0.3)
+
+    def test_t_from_the_stem_is_still_swept(self):
+        # Left and right but no straight looks like a line end with a crossbar.
+        self.drive([INBOUND, LEFT, RIGHT], until=lambda: bool(self.node.junctions))
+        self.assertGreater(self.scan_rotation, math.radians(360))
+
+    def test_driveover_can_be_turned_off(self):
+        self.node.driveover_junctions = False
+        self.drive([INBOUND, STRAIGHT, LEFT], until=lambda: bool(self.node.junctions))
+        self.assertGreater(self.scan_rotation, math.radians(120))
+
+    # ALIGN_LINE after a turn: a 1.8 cm line never has both inner sensors
+    # (at +-1 cm) on black at once, like a 2.5 cm line most of the time in Gazebo.
+
+    def align_on_narrow_line(self, heading_hint, yaw=0.0, ticks=30):
+        patcher = mock.patch(f'{__name__}.HALF_LINE', 0.009)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.node._update_pose(0.0, 0.006, yaw)
+        self.robot = FloorHarness(self.node, [(-1.0, 0.0, 2.0, 0.0)], self.clock)
+        self.node.line_search_after = maze_solver.FOLLOW
+        self.node._change_state(maze_solver.ALIGN_LINE)
+        self.node.align_heading = heading_hint
+        self.node.align_last_black_at = self.clock[0]
+        for _ in range(ticks):
+            if self.node.state != maze_solver.ALIGN_LINE:
+                break
+            self.robot.tick()
+
+    def test_align_after_turn_leaves_with_one_inner_sensor(self):
+        self.align_on_narrow_line(heading_hint=0.0)
+        self.assertEqual(maze_solver.FOLLOW, self.node.state)
+        self.assertIsNone(self.node.align_heading)
+
+    def test_align_without_known_heading_needs_both_inner_sensors(self):
+        self.align_on_narrow_line(heading_hint=None)
+        self.assertEqual(maze_solver.ALIGN_LINE, self.node.state)
+
+    def test_align_off_heading_needs_both_inner_sensors(self):
+        self.align_on_narrow_line(heading_hint=0.6)
+        self.assertEqual(maze_solver.ALIGN_LINE, self.node.state)
 
     def test_known_node_needs_the_robot_at_the_node(self):
         self.use_team()

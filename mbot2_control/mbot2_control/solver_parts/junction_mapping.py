@@ -14,6 +14,7 @@ from .config import (
     LOOKAHEAD_M,
     KNOWN_NODE_RADIUS_M,
     TEAM_MAP_FRESH_SECONDS,
+    DRIVEOVER_MIN_STRONG,
     FOLLOW,
     JUNCTION_PAUSE,
     JUNCTION_SCAN,
@@ -226,6 +227,7 @@ class JunctionMappingMixin:
 
     def _start_junction_scan(self):
         self.driveover_guess = None
+        self.scan_stop_at_arm = False
         self.scan_pending = False
         self.center_on_axle = False
         self.scan_pivot = self._axle_point(self.pose)
@@ -265,21 +267,49 @@ class JunctionMappingMixin:
             self._finish_junction_scan()
             return
         if not self.scan_from_line_end:
-            # Shadow mode: what a drive-over would decide without this sweep.
+            # What a drive-over decides without a sweep: the sides the outer
+            # sensors touched, and straight from the inner sensors here.
             guess = set(self.scan_sides)
             if self.scan_hits['straight']:
                 guess.add('straight')
-            self.driveover_guess = {
-                'guess': guess,
-                'frames': {side: list(counts) for side, counts in self.hit_frames.items()},
-            }
+            frames = {side: list(counts) for side, counts in self.hit_frames.items()}
+            clear = (self.driveover_junctions and self.scan_sides and all(
+                frames[side][0] >= DRIVEOVER_MIN_STRONG for side in self.scan_sides))
+            # Only where what follows confirms it: with a straight arm the
+            # inner sensors already prove a junction, not a line end with a
+            # crossbar (which looks the same to the outer sensors).
+            if clear and 'straight' in guess:
+                # Perpendicular maze: arms lie at 0 and +-90 deg of the way in.
+                self.scan_hits = {'straight': [0.0] if 'straight' in guess else [],
+                                  'left': [math.pi / 2] if 'left' in guess else [],
+                                  'right': [-math.pi / 2] if 'right' in guess else []}
+                self.last_driveover = {'guess': guess, 'frames': frames,
+                                       'scan': None, 'agree': None}
+                self.get_logger().info(
+                    'DRIVEOVER guess=' + self._exit_code(guess) + ' scan=skip '
+                    f"L={frames['left'][0]}/{frames['left'][1]} "
+                    f"R={frames['right'][0]}/{frames['right'][1]}")
+                self._finish_junction_scan()
+                return
+            # A corner (one side, no straight): sweep that side only until
+            # the inner sensors cross the arm, not on to 130 deg and back.
+            # No arm found (a crossbar stub) still sweeps to the end.
+            self.scan_stop_at_arm = bool(clear and len(self.scan_sides) == 1)
+            # Otherwise (a side seen only weakly, or both sides without a
+            # straight arm): full sweep. Log the guess next to the result.
+            self.driveover_guess = {'guess': guess, 'frames': frames}
         self._change_state(JUNCTION_SCAN)
 
     def _scan_junction(self, cmd):
         """Sweep to ±130° on each touched side, noting inner-sensor black."""
         theta = angle_difference(self.pose[2], self.scan_heading)
-        if self.sensors.black[1] or self.sensors.black[2]:
+        inner = self.sensors.black[1] or self.sensors.black[2]
+        if inner:
             self._bin_scan_angle(theta)
+        if (self.scan_stop_at_arm and self.scan_phases
+                and self.scan_hits[self.scan_phases[0]] and not inner):
+            # Crossed the whole arm: its centre is the mean of the hits.
+            self.scan_phases = []
         while self.scan_phases and (
                 (self.scan_phases[0] == 'left' and theta >= SCAN_LIMIT_RAD) or
                 (self.scan_phases[0] == 'right' and theta <= -SCAN_LIMIT_RAD)):
@@ -296,11 +326,7 @@ class JunctionMappingMixin:
         self.driveover_guess = None
         self.last_driveover = {**guess, 'scan': scanned,
                                'agree': guess['guess'] == scanned}
-        letters = {'left': 'L', 'straight': 'S', 'right': 'R'}
-
-        def code(names):
-            return ''.join(letters[n] for n in ('left', 'straight', 'right')
-                           if n in names) or '-'
+        code = self._exit_code
         frames = guess['frames']
         # One parseable line per sweep; strong/weak counts per side.
         self.get_logger().info(
@@ -308,6 +334,13 @@ class JunctionMappingMixin:
             f"agree={int(self.last_driveover['agree'])} "
             f"L={frames['left'][0]}/{frames['left'][1]} "
             f"R={frames['right'][0]}/{frames['right'][1]}")
+
+    @staticmethod
+    def _exit_code(names):
+        """Short exit code for logs: 'LSR' order, '-' for none."""
+        letters = {'left': 'L', 'straight': 'S', 'right': 'R'}
+        return ''.join(letters[n] for n in ('left', 'straight', 'right')
+                       if n in names) or '-'
 
     def _bin_scan_angle(self, theta):
         """File an exit angle; the way in (about 180 deg) fits no window."""

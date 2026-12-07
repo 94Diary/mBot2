@@ -37,6 +37,7 @@ from .config import (
     YIELD_LINE_END_M,
     ANCHOR_TURN_SPEED,
     INNER_CONFIRM_TICKS,
+    ALIGN_HEADING_TOLERANCE_RAD,
     SIGNAL_STALE_SECONDS,
     SEARCH_LOG_SECONDS,
     RGB_FRONT_OFFSET_M,
@@ -325,6 +326,7 @@ class ControlLoopMixin:
                     self.wait_for_yellow_clear = True
                     self._new_segment()
                 self.line_search_after = self.turn_after
+                self.align_heading = self.turn_target
                 if self.turn_kind == 'BRANCH':
                     self.branch_capture_heading = self.turn_target
                     self.branch_capture_start_distance = self.distance_total
@@ -607,9 +609,19 @@ class ControlLoopMixin:
                 if error:
                     self.align_last_side = 1 if error > 0 else -1
                 inner_pair = self.sensors.black[1] and self.sensors.black[2]
+                # Just after a turn: facing the way it turned, one inner
+                # sensor on the line (and no outer) is on the line; the
+                # line follower centres it while driving.
+                on_heading = (
+                    self.align_heading is not None
+                    and (self.sensors.black[1] or self.sensors.black[2])
+                    and not (self.sensors.black[0] or self.sensors.black[3])
+                    and abs(angle_difference(self.align_heading, self.pose[2]))
+                    <= ALIGN_HEADING_TOLERANCE_RAD)
                 self.inner_confirm_ticks = (
-                    self.inner_confirm_ticks + 1 if inner_pair else 0)
+                    self.inner_confirm_ticks + 1 if inner_pair or on_heading else 0)
                 if self.inner_confirm_ticks >= INNER_CONFIRM_TICKS:
+                    self.align_heading = None
                     self._change_state(self.line_search_after)
                     self.get_logger().debug(
                         f'สองตัวในอยู่บนเส้นแล้ว: black={self.sensors.black}')

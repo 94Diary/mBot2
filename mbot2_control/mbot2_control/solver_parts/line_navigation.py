@@ -360,6 +360,7 @@ class LineNavigationMixin:
                 and (self.sensors.black[0] or self.sensors.black[3])):
             # Outer-only is a line edge, not a centered path to drive along.
             self.line_search_after = self.state
+            self.align_heading = None  # drifted at some angle: no known heading
             self.align_last_black_at = time.monotonic()
             self.inner_confirm_ticks = 0
             self.align_last_side = 1 if self.sensors.black[0] else -1
@@ -397,6 +398,7 @@ class LineNavigationMixin:
 
     def _begin_line_recovery(self, after_state, anchor=None):
         self._drop_ahead_request()
+        self.align_heading = None  # a search turns the robot anywhere
         self.line_search_after = after_state
         anchor = anchor or self.last_centered_pose or self.pose
         previous = self.line_lost_anchor

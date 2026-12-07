@@ -140,6 +140,10 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         # True: C4 (team arbitrates, loser hides in a side branch).
         # False: the robot without priority turns round and drives back.
         self.declare_parameter('head_on_hiding', False)
+        # Decide a junction's exits from the drive-over when the evidence is
+        # clear, instead of sweeping in place (phase 3). False: always sweep.
+        self.declare_parameter('driveover_junctions', True)
+        self.driveover_junctions = bool(self.get_parameter('driveover_junctions').value)
         self.team_enabled = bool(self.get_parameter('team_enabled').value)
         self.use_ground_truth = bool(self.get_parameter('use_ground_truth').value)
         self.head_on_hiding = bool(self.get_parameter('head_on_hiding').value)
@@ -262,7 +266,11 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         # inner one on its side ('weak', e.g. drifted onto the line edge).
         self.hit_frames = {'left': [0, 0], 'right': [0, 0]}
         self.driveover_guess = None  # what a drive-over would decide, pre-scan
+        self.scan_stop_at_arm = False  # corner: end the sweep once past the arm
         self.last_driveover = None  # guess vs. scan, for the log and tests
+        # Heading the robot should have while squaring up on a line (the
+        # turn's target), or None when unknown (e.g. after a line search).
+        self.align_heading = None
         self.scan_from_line_end = False
         self.scan_hit_world = None
         self.trigger_resume_distance = 0.0

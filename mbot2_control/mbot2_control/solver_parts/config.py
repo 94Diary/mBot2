@@ -48,6 +48,14 @@ ANCHOR_TRAVEL_SPEED = 0.10
 ANCHOR_TURN_SPEED = 0.65
 ANCHOR_SWEEP_RAD = 0.65
 INNER_CONFIRM_TICKS = 2        # สองตัวในต้องเห็นดำติดต่อกันก่อนวิ่งปกติ
+# After a turn the heading is known: one inner sensor on the line (no outer)
+# is enough to leave ALIGN_LINE when the robot faces within this of it. In
+# Gazebo both inner sensors see a 2.5 cm line together only ~1/3 of the time.
+ALIGN_HEADING_TOLERANCE_RAD = 0.25
+# Drive-over: a side counts as an arm when the outer sensor saw it this many
+# times together with both inner sensors (MapLoop1 shadow run: every side
+# with >= 2 was a real arm; the two false ones had 0).
+DRIVEOVER_MIN_STRONG = 2
 SIGNAL_STALE_SECONDS = 2.0     # ข้อมูลหายจริงจึงพักคำสั่งขับ และกลับมาทำต่อเมื่อข้อมูลมา
 SEARCH_LOG_SECONDS = 10.0
 JUNCTION_PAUSE_SECONDS = 1.0
