@@ -103,5 +103,20 @@ class TeamLedgerTest(unittest.TestCase):
         self.assertAlmostEqual(math.pi / 2, peer['heading'])
 
 
+class ArmHeadingTest(unittest.TestCase):
+    def test_arm_far_off_its_cardinal_direction_is_stored_cardinal(self):
+        # Map1_Walled run_p38 r2: J41's east arm stored at -0.54 rad sent
+        # mbot1 off the line on its route to the goal.
+        node = {'branches': {}}
+        self.assertEqual(0.0, TeamLedger._branch(node, 0, -0.54)['heading'])
+        south = TeamLedger._branch(node, 3, -math.pi / 2 - 0.5)['heading']
+        self.assertAlmostEqual(0.0, math.sin(south) + 1.0)  # straight south
+
+    def test_arm_close_to_its_cardinal_direction_keeps_the_measure(self):
+        node = {'branches': {}}
+        self.assertEqual(0.2, TeamLedger._branch(node, 0, 0.2)['heading'])
+        self.assertEqual(math.pi - 0.3, TeamLedger._branch(node, 2, math.pi - 0.3)['heading'])
+
+
 if __name__ == '__main__':
     unittest.main()

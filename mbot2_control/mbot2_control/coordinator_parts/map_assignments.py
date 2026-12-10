@@ -2,11 +2,21 @@
 
 import math
 from .config import (
+    GOAL_MATCH_M,
     leg_length,
     JUNCTION_REACHED_M,
     JUNCTION_PASSED_M,
     REASSIGN_MARGIN_M,
+    TURN_BACK_PENALTY_M,
+    FINDER_BONUS_M,
+    ASSIGN_COMMIT_M,
+    LOST_NO_QUEST_SECONDS,
+    START_AREA_M,
+    ASSIGN_HOLD_SECONDS,
+    PHYSICAL_NODE_M,
+    PHYSICAL_EXIT_M,
     direction_key,
+    arm_heading,
 )
 
 
@@ -33,6 +43,7 @@ class MapAssignmentsMixin:
             'x': float(report['x']),
             'y': float(report['y']),
             'heading': float(report.get('heading', 0.0)),
+            'heading_known': report.get('heading') is not None,
             'state': str(report.get('state', 'UNKNOWN')),
             'returning': bool(report.get('returning', False)),
             'yield_to': report.get('yield_to'),
@@ -46,7 +57,16 @@ class MapAssignmentsMixin:
             'route_order': route_order,
             'seen_at': now,
         }
+        self._track_physical(robot)
+        lost = self.__dict__.setdefault('line_lost_since', {})
+        if self.robots[robot]['state'] == 'LINE_LOST':
+            clock = self.window_now if getattr(self, 'window_now', None) is not None else now
+            lost.setdefault(robot, clock)
+        else:
+            lost.pop(robot, None)
         trail = self.trails.get(robot)
+        if trail is None:
+            self._place_in_start_box(robot)
         node = self.junctions.get(trail[0]) if trail else None
         if node is not None and node['kind'] == 'JUNCTION':
             dx = self.robots[robot]['x'] - node['x']
@@ -62,6 +82,57 @@ class MapAssignmentsMixin:
                 self.junction_reached.add(robot)
         self._update_assignments(now)
 
+    def _track_physical(self, robot):
+        """Note the last node a robot really stood on and the way it drove off."""
+        physical = self.__dict__.setdefault('physical', {})
+        pose = self.robots[robot]
+        near = min(((math.hypot(n['x'] - pose['x'], n['y'] - pose['y']), n['id'])
+                    for n in self.junctions.values() if n['kind'] != 'GOAL'),
+                   default=None)
+        record = physical.get(robot)
+        if near is not None and near[0] <= PHYSICAL_NODE_M:
+            if record is None or record['node'] != near[1]:
+                physical[robot] = {'node': near[1], 'exit': None,
+                                   'before': record if record and record['exit'] is not None
+                                   else (record or {}).get('before')}
+            else:
+                # Back on the same node (out of a side arm it hid in): the
+                # way it leaves next is the one that counts, not the arm.
+                record['exit'] = None
+            return
+        if record is None or record['exit'] is not None:
+            return
+        node = self.junctions.get(record['node'])
+        if node is None:
+            return
+        dx, dy = pose['x'] - node['x'], pose['y'] - node['y']
+        if math.hypot(dx, dy) >= PHYSICAL_EXIT_M:
+            record['exit'] = direction_key(math.atan2(dy, dx))
+
+    def _physical_trail(self, robot, arriving_at):
+        """(node, exit) the robot really left last, other than the node it reaches."""
+        record = self.__dict__.get('physical', {}).get(robot)
+        for _ in range(2):
+            if record is None:
+                return None
+            if (record['exit'] is not None and record['node'] != arriving_at
+                    and record['node'] in self.junctions):
+                return (record['node'], record['exit'])
+            record = record.get('before')
+        return None
+
+    def _place_in_start_box(self, robot):
+        """Put a robot still waiting in the start box on the start's first line."""
+        # It has not reached the line yet (the start gate holds it), so it
+        # has no trail, and without one the team cannot tell how far it is
+        # from any quest: it would never be given one.
+        pose = self.robots[robot]
+        start = next((n for n in self.junctions.values() if n['kind'] == 'START'), None)
+        if (start is None or not start['branches']
+                or leg_length(pose['x'], start['x'], pose['y'], start['y']) > START_AREA_M):
+            return
+        self.trails[robot] = (start['id'], next(iter(start['branches'])))
+
     def _is_task(self, node, key, robot, now):
         """Tell whether a branch is still unexplored work nobody has taken."""
         branch = node['branches'].get(key)
@@ -70,8 +141,22 @@ class MapAssignmentsMixin:
         owner = branch['owner']
         busy = owner not in (None, robot) and self._live(owner, now)
         return (branch['status'] != 'BLOCKED' and branch.get('leads_to') is None
-                and (not branch.get('arrived_by') or branch.get('observed_exit')) and not busy
+                # Only an arm a scan really saw: arms made by a map link (from
+                # an arrival heading, which a robot mid-turn can get wrong)
+                # were sent out as quests where no line is (Map2 run_p26:
+                # J72/2, J132/0).
+                and branch.get('observed_exit') and not busy
                 and branch.get('hidden_by') is None)
+
+    @staticmethod
+    def _corner_asked_at(node):
+        """Tell whether a 'junction' is a corner a robot only stopped to ask at."""
+        # Way in and one way out: the robot there drives on through it, but
+        # it is no quest for others; quests are arms of junctions of three
+        # lines or more (Map2 run_p27 J47: a corner's way out was sent out
+        # twice).
+        return len(node['branches']) < 3 and any(
+            branch.get('arrived_by') for branch in node['branches'].values())
 
     def _is_fallback_task(self, node, key, robot, now):
         """Tell whether an arm with an unknown far end is worth driving anyway."""
@@ -104,39 +189,101 @@ class MapAssignmentsMixin:
 
     def _robot_reach(self, robot, target_id, now):
         """Measure the mapped distance to a node, back or ahead along its leg."""
-        trail = self.trails.get(robot)
+        return self._reach_and_turn(robot, target_id, now)[0]
+
+    def _reach_and_turn(self, robot, target_id, now):
+        """(distance to a node, whether the robot must turn round to drive it)."""
+        # From where the robot really is (the last node it stood on and the
+        # way it drove off) when known; its own trail can be stale and made
+        # robots look tens of metres away from a quest beside them (Map1
+        # run_p23 t=360: J64/3 went to mbot1 at 19 m, mbot2 stood 0.84 m off).
         pose = self.robots.get(robot)
-        if trail is None or pose is None or trail[0] not in self.junctions:
-            return math.inf
+        if pose is None:
+            return math.inf, False
+        legs = []
+        record = self.__dict__.get('physical', {}).get(robot)
+        if record is not None and record['node'] in self.junctions:
+            legs.append((record['node'], record['exit']))
+        trail = self.trails.get(robot)
+        if trail is not None and trail[0] in self.junctions:
+            legs.append(trail)
+        if not legs:
+            return math.inf, False
         reach = self._graph_distances([target_id], robot, now)
-        behind = self.junctions[trail[0]]
-        link = behind['branches'].get(trail[1], {}).get('leads_to')
-        best = math.inf
-        for node in (behind, self.junctions.get(link['node']) if link else None):
-            if node is not None and node['id'] in reach:
-                best = min(best, leg_length(pose['x'], node['x'], pose['y'], node['y'])
-                           + reach[node['id']])
-        return best
+        for behind_id, key in legs:
+            behind = self.junctions[behind_id]
+            link = behind['branches'].get(key, {}).get('leads_to') if key is not None else None
+            best = (math.inf, False)
+            for node in (behind, self.junctions.get(link['node']) if link else None):
+                if node is not None and node['id'] in reach:
+                    turn = self._turn_cost(pose, node)
+                    best = min(best, (leg_length(pose['x'], node['x'], pose['y'], node['y'])
+                                      + reach[node['id']] + turn, turn > 0.0))
+            if best[0] < math.inf:
+                return best
+        return math.inf, False
+
+    @staticmethod
+    def _turn_cost(pose, node):
+        """Extra distance for a robot that must turn round to drive to a node."""
+        dx, dy = node['x'] - pose['x'], node['y'] - pose['y']
+        if math.hypot(dx, dy) < 0.10:
+            return 0.0  # standing on it: it turns there anyway
+        off = math.atan2(dy, dx) - pose.get('heading', 0.0)
+        off = math.atan2(math.sin(off), math.cos(off))
+        return TURN_BACK_PENALTY_M if abs(off) > math.pi / 2 else 0.0
 
     def _update_assignments(self, now):
         """Give idle robots the nearest unexplored branches, closest pairs first."""
         if self.goal is not None:
             self.assignments.clear()
             return
+        clock = self.window_now if getattr(self, 'window_now', None) is not None else now
+        stuck = {r for r, since in self.__dict__.get('line_lost_since', {}).items()
+                 if clock - since >= LOST_NO_QUEST_SECONDS}
         idle = [r for r, p in self.robots.items()
                 if self._live(r, now) and p['state'] not in ('GOAL_PARKING', 'GOAL_REACHED')
-                and not self._busy(r)]
+                and not self._busy(r) and r not in stuck]
         tasks = {(n['id'], k) for n in self.junctions.values() for k in n['branches']
-                 if self._is_task(n, k, None, now)}
+                 if self._is_task(n, k, None, now) and not self._corner_asked_at(n)}
+
+        def came_by(robot, task):
+            # The arm this robot drove in along: it is never sent back up it
+            # (a junction never offers the way in), so as a quest it would
+            # wait there for ever (Map2 run_p25: mbot5 stood at J55 holding
+            # J55/2, the arm it came by, and was told to wait 102 times).
+            branch = self.junctions[task[0]]['branches'].get(task[1], {})
+            return robot in (branch.get('arrived_by') or ())
+
         for robot, task in list(self.assignments.items()):
-            if robot not in idle or (task['junction_id'], task['direction']) not in tasks:
+            key = (task['junction_id'], task['direction'])
+            if robot not in idle or key not in tasks or came_by(robot, key):
                 del self.assignments[robot]
         reach = {}
 
         def distance(robot, task):
             if (robot, task[0]) not in reach:
-                reach[(robot, task[0])] = self._robot_reach(robot, task[0], now)
+                d = self._robot_reach(robot, task[0], now)
+                if robot == self.junctions[task[0]].get('found_by'):
+                    d -= FINDER_BONUS_M
+                reach[(robot, task[0])] = d
             return reach[(robot, task[0])]
+
+        def committed(robot, task):
+            # Nearly at the quest's junction: keep it, whoever else frees up.
+            pose, node = self.robots[robot], self.junctions[task[0]]
+            return leg_length(pose['x'], node['x'], pose['y'], node['y']) <= ASSIGN_COMMIT_M
+
+        since = self.__dict__.setdefault('assignment_since', {})
+        lost = self.__dict__.setdefault('assignment_lost', {})
+        clock = self.window_now if getattr(self, 'window_now', None) is not None else now
+
+        def held(robot):
+            return (robot in self.assignments
+                    and clock - since.get(robot, -math.inf) < ASSIGN_HOLD_SECONDS)
+
+        def lost_lately(robot, task):
+            return clock - lost.get((robot, task), -math.inf) < 2 * ASSIGN_HOLD_SECONDS
 
         for _ in range(len(idle) * max(1, len(tasks)) + 1):
             taken = {(a['junction_id'], a['direction']): r
@@ -146,6 +293,9 @@ class MapAssignmentsMixin:
                 current = self.assignments.get(robot)
                 mine = (math.inf if current is None else
                         distance(robot, (current['junction_id'], current['direction'])))
+                if current is not None and committed(
+                        robot, (current['junction_id'], current['direction'])):
+                    continue
                 for task in tasks:
                     if self._avoided(robot, *task, now):
                         continue
@@ -154,7 +304,9 @@ class MapAssignmentsMixin:
                         continue
                     d = distance(robot, task)
                     holder = taken.get(task)
-                    if d == math.inf:
+                    if d == math.inf or lost_lately(robot, task) or came_by(robot, task):
+                        continue
+                    if holder is not None and committed(holder, task):
                         continue
                     if current is not None and holder is not None:
                         # Both robots are already sent somewhere: swap the two
@@ -162,8 +314,8 @@ class MapAssignmentsMixin:
                         # pair (MapLoop1 run_p11: mbot1 and mbot3 crossed the
                         # whole maze to each other's side).
                         mine_key = (current['junction_id'], current['direction'])
-                        if mine_key == task:
-                            continue
+                        if mine_key == task or held(robot) or held(holder):
+                            continue  # a swap only once both quests settled
                         before = mine + distance(holder, task)
                         after = d + distance(holder, mine_key)
                         if after + REASSIGN_MARGIN_M > before:
@@ -187,13 +339,31 @@ class MapAssignmentsMixin:
                 if old is not None:
                     self.assignments[holder] = old  # swap
             self.assignments[robot] = {'junction_id': task[0], 'direction': task[1]}
+            since[robot] = clock
+            if holder is not None:
+                lost[(holder, task)] = clock  # it may not take it straight back
+                if holder in self.assignments:
+                    since[holder] = clock
+            if old is not None:
+                lost[(robot, (old['junction_id'], old['direction']))] = clock
+
+    def quest_snapshot(self, now):
+        """Quests for /maze_team/state, each saying if the way is behind the robot."""
+        # Worked out afresh each time: a robot given a quest as it stood on
+        # a junction may drive on away from it before it sees the quest.
+        return {robot: {**quest, 'turn_back': self._reach_and_turn(
+                    robot, quest['junction_id'], now)[1]}
+                for robot, quest in self.assignments.items()}
 
     def _junction(self, x, y, kind='JUNCTION'):
         if kind in ('START', 'GOAL'):
-            # One of each, never merged with a junction next to it: robots
-            # leave the start box and first see the goal area at different
-            # points, sometimes only centimetres from a junction.
-            same = next((n for n in self.junctions.values() if n['kind'] == kind), None)
+            # Never merged with a junction next to it: robots leave the start
+            # box and first see the goal area at different points, sometimes
+            # only centimetres from a junction. One start; one node per goal
+            # area (a world can have several goals, e.g. Map2 has two).
+            same = next((n for n in self.junctions.values() if n['kind'] == kind and (
+                kind == 'START' or math.hypot(n['x'] - x, n['y'] - y) <= GOAL_MATCH_M)),
+                None)
             if same is not None:
                 return same
         else:
@@ -218,10 +388,10 @@ class MapAssignmentsMixin:
             key, {'status': 'OPEN', 'owner': None, 'visited_by': []})
         branch.setdefault('leads_to', None)
         if heading is not None and 'heading' not in branch:
-            branch['heading'] = float(heading)
+            branch['heading'] = arm_heading(heading, key)
         return branch
 
-    def _link(self, robot, node, approach_heading):
+    def _link(self, robot, node, approach_heading, retry=True):
         """Join the branch this robot last left by to its way into node."""
         enter = direction_key(float(approach_heading) + math.pi)
         self._branch(node, enter, float(approach_heading) + math.pi)
@@ -244,7 +414,13 @@ class MapAssignmentsMixin:
             return  # mapped already: the robot just did not report the corners
         if (out_branch['leads_to'] not in (None, there) or
                 in_branch['leads_to'] not in (None, back)):
-            # e.g. a robot backing through a node while yielding
+            # e.g. a robot backing through a node while yielding. Its own
+            # trail may be stale: try where it really was before dropping it.
+            real = self._physical_trail(robot, node['id']) if retry else None
+            if real is not None and real != trail:
+                self.trails[robot] = real
+                self._link(robot, node, approach_heading, retry=False)
+                return
             self.link_conflicts.append(
                 f"{robot}: J{previous['id']}/{exit_dir} -> J{node['id']}/{enter} "
                 f"contradicts {out_branch['leads_to']} / {in_branch['leads_to']}")
@@ -286,6 +462,33 @@ class MapAssignmentsMixin:
                 beyond['status'] = 'BLOCKED'
                 beyond['owner'] = None
         return True
+
+    def _unblock_chains_to(self, node):
+        """Lift dead-end marks on arms whose corners lead to this junction."""
+        # A dead-end mark covers a junction's whole arm, corners and all. If
+        # the explorer drove past a junction on that arm without seeing it
+        # and hit the wall beyond, the mark lands on the first junction; once
+        # a robot finds the missed junction, every route through it was cut.
+        # MapSwarm1 run_p32: J52/3 stayed BLOCKED after the junction at
+        # (0.61, -1.80) was found past five corners on it, so the quests
+        # mbot1 then found beyond it were out of reach for the other four,
+        # which waited at their junctions for good.
+        if node['kind'] != 'JUNCTION':
+            return
+        for branch in node['branches'].values():
+            link = branch.get('leads_to')
+            for _ in range(len(self.junctions)):
+                there = self.junctions.get(link['node']) if link else None
+                if there is None or there['kind'] != 'CORNER':
+                    break
+                arms = [k for k in there['branches'] if k != link['enter_dir']]
+                link = there['branches'][arms[0]].get('leads_to') if len(arms) == 1 else None
+            if there is None or there['kind'] != 'JUNCTION' or there['id'] == node['id']:
+                continue
+            arm = there['branches'].get(link['enter_dir'])
+            if arm is not None and arm['status'] == 'BLOCKED' and not arm.get('phantom'):
+                arm['status'] = 'OPEN'
+                arm['owner'] = None
 
     def _through_corners(self, link, there):
         """Tell whether a recorded link reaches there passing only corners."""
@@ -351,11 +554,18 @@ class MapAssignmentsMixin:
             self._branch(node, direction_key(heading), heading)
             self.trails[robot] = (node['id'], direction_key(heading))
             return node
+        exploring = robot in self.robots and self._busy(robot)
         self._link(robot, node, approach)
         if kind == 'CORNER':
             exit_heading = float(report['exit_heading'])
-            self._branch(node, direction_key(exit_heading), exit_heading)
+            branch = self._branch(node, direction_key(exit_heading), exit_heading)
             self.trails[robot] = (node['id'], direction_key(exit_heading))
+            if exploring and branch.get('leads_to') is None and branch['owner'] is None:
+                # Still exploring the same new corridor round the corner: it
+                # stays busy, never free for a quest (Map2 run_p25: mbot2 and
+                # mbot3 got quests right after a corner and drove on away).
+                branch['owner'] = robot
+                branch['status'] = 'CLAIMED'
         else:  # DEAD_END: the robot turns back the way it came
             self.trails[robot] = (node['id'], direction_key(approach + math.pi))
         return node

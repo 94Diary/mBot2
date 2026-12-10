@@ -65,15 +65,15 @@ cd ~/ros2_ws
 source /opt/ros/humble/setup.bash
 colcon build --packages-select mbot2_control mbot2_description --symlink-install
 source install/setup.bash
-ros2 launch mbot2_description two_mbot2.launch.py world:=MapLoop1 robot_count:=3
+ros2 launch mbot2_description two_mbot2.launch.py world:=MapSwarm1
 ~~~
 
 ตัวเลือกของ launch:
 
 | ตัวเลือก | ความหมาย |
 |---|---|
-| `robot_count:=1..5` | จำนวนหุ่น (ค่าเริ่มต้น 3) |
-| `world:=Map1` | สนาม: `Map1` (ค่าเริ่มต้น), `Map1_Walled`, `Map2`, `mbot2_seed7_maze`, `MapLoop1` (สนามที่มีวง) |
+| `robot_count:=1..5` | จำนวนหุ่น (ไม่ใส่ = จำนวนที่แนะนำของสนาม: seed7 3, Map1_Walled 4, MapSwarm1 5, MapReal1 2) |
+| `world:=mbot2_seed7_maze` | สนาม 3 ระดับ: `mbot2_seed7_maze` (ง่าย, ค่าเริ่มต้น: เส้น เป้า 1), `Map1_Walled` (กลาง: เส้นและกำแพง เป้า 1), `MapSwarm1` (ยาก: กริด 12×12 มีวง 4 จุด เป้า 2 จุดคนละมุม) และ `MapReal1` (สนามเล็ก 5×5 สำหรับทำสนามจริง ดู `docs/MapReal1_build.md`) |
 | `headless:=true` | ไม่เปิดหน้าต่าง 3D (เร็วกว่า ใช้ตอนวัดผล) |
 | `start_controllers:=false` | เปิดแค่ซิม ไม่เปิดตัวควบคุม |
 
@@ -104,7 +104,7 @@ ros2 topic echo /maze_team/state           # snapshot ของทีมทุ�
 
 ~~~bash
 export LIBGL_ALWAYS_SOFTWARE=1 ROS_DOMAIN_ID=37
-ros2 launch mbot2_description two_mbot2.launch.py world:=MapLoop1 robot_count:=3 headless:=true > launch.log 2>&1 &
+ros2 launch mbot2_description two_mbot2.launch.py world:=MapSwarm1 robot_count:=5 headless:=true > launch.log 2>&1 &
 python3 ~/ros2_ws/src/mbot2_description/scripts/record_team.py team.jsonl 3
 ~~~
 
@@ -371,7 +371,7 @@ ros2 topic pub --once /mbot1/cmd_vel geometry_msgs/msg/Twist \
 │   │   │   ├── world_profiles.py      จุดวางหุ่นและค่าของแต่ละสนาม (เพิ่มสนามใหม่ที่นี่)
 │   │   │   └── gz_sim.launch.py       หุ่นเดี่ยวแบบเดิม
 │   │   ├── urdf/mbot2.urdf.xacro      โมเดล, sensors, Gazebo topics/plugins
-│   │   ├── worlds/                    Map1, Map1_Walled, Map2, mbot2_seed7_maze, MapLoop1 (+ รูปเฉลย)
+│   │   ├── worlds/                    mbot2_seed7_maze, Map1_Walled, MapSwarm1, MapReal1 (+ รูปเฉลย)
 │   │   ├── scripts/                   maze_gen.py / generate_maze_world.py (สร้างสนามมีวง),
 │   │   │                              record_team.py / team_stats.py (บันทึกและสรุปผลซิม)
 │   │   └── test/                      เทสต์ของสนามและตัวสรุปผล
@@ -392,7 +392,7 @@ ros2 topic pub --once /mbot1/cmd_vel geometry_msgs/msg/Twist \
 └── log/                               log ของ colcon: ห้ามแก้
 ~~~
 
-แก้โค้ดใน src เท่านั้น ห้ามแก้ `MapLoop1.sdf` ด้วยมือ (สร้างใหม่ด้วย `generate_maze_world.py` จาก seed ในหัวไฟล์)
+แก้โค้ดใน src เท่านั้น ห้ามแก้ `MapSwarm1.sdf` ด้วยมือ (สร้างใหม่ด้วย `generate_maze_world.py` จาก seed ในหัวไฟล์)
 
 ## ไฟล์ที่ต้องรู้
 
@@ -453,7 +453,7 @@ PEER_WAIT_TURN_BACK_SECONDS = 15  # รอเพื่อนนานเกิ�
 ไม่ต้องแก้โค้ด ใส่ตัวเลือกตอน launch:
 
 ~~~bash
-ros2 launch mbot2_description two_mbot2.launch.py world:=MapLoop1 robot_count:=5
+ros2 launch mbot2_description two_mbot2.launch.py world:=MapSwarm1 robot_count:=5
 ~~~
 
 จุดวางหุ่น 5 จุดของแต่ละสนามกำหนดไว้ใน `mbot2_description/launch/world_profiles.py` (`PROFILES`) launch ตัดตามจำนวนที่ขอ
@@ -497,9 +497,9 @@ ros2 launch mbot2_description two_mbot2.launch.py
 
 ## ลำดับการฝึกที่แนะนำ
 
-1. รัน `robot_count:=1 world:=Map1` แล้วดู log ของ maze_solver ว่าเปลี่ยน state อย่างไร
+1. รัน `robot_count:=1 world:=mbot2_seed7_maze` แล้วดู log ของ maze_solver ว่าเปลี่ยน state อย่างไร
 2. ใช้ `ros2 run mbot2_control team_map_view` ดูแผนที่ที่หุ่นสร้างขึ้น
 3. รัน `robot_count:=3` แล้วสังเกตว่าหุ่นแบ่งกิ่งกันอย่างไร (`ros2 topic echo /maze_team/decision`)
-4. ลองสนามที่มีวง `world:=MapLoop1`
+4. ลองสนามกำแพง `world:=Map1_Walled` แล้วสนามยากที่มีวง `world:=MapSwarm1 robot_count:=5`
 5. อ่าน `mbot2_control/MULTI_ROBOT.md` และ `TestSim.md` เพื่อดูว่าเคยแก้อะไรและทำไม
 6. อ่าน `toRealbot.md` เพื่อดูว่าส่วนไหนยังใช้กับหุ่นจริงไม่ได้ แล้วเลือกข้อมาทำต่อ

@@ -115,10 +115,13 @@ def test_start_and_goal_plates():
     root = ET.fromstring(to_sdf(m, 'X'))
     sx, sy = cell_xy(m, m.start)
     gx, gy = cell_xy(m, m.goal)
-    assert pose_of(root, 'start_plate')[:2] == pytest.approx((sx - 0.5, sy))
-    assert pose_of(root, 'goal_plate')[:2] == pytest.approx((gx + 0.55, gy))
-    assert pose_of(root, 'start_lead_in')[:2] == pytest.approx((sx - 0.44, sy))
-    assert pose_of(root, 'goal_parking_line')[:2] == pytest.approx((gx + 0.44, gy))
+    # 5 robots in a row: start box 1.40-0.10 m before the start node, goal area
+    # 0.10-1.45 m past the goal node
+    assert pose_of(root, 'start_plate')[:2] == pytest.approx((sx - 0.75, sy))
+    assert pose_of(root, 'goal_plate')[:2] == pytest.approx((gx + 0.775, gy))
+    assert pose_of(root, 'start_lead_in')[:2] == pytest.approx((sx - 0.69, sy))
+    assert pose_of(root, 'goal_parking_line')[:2] == pytest.approx((gx + 0.70, gy))
+    assert not [v for v in root.iter('visual') if v.get('name') == 'goal_plate_2']
     # the lead-in and parking line reach past their node, so no gap at the join
     sizes = {v.get('name'): float(v.find('geometry/box/size').text.split()[0])
              for v in root.iter('visual')
@@ -189,17 +192,53 @@ def test_pick_seed_gives_up():
         maze_gen.pick_seed(size=10, loops=7, min_path=500, last=5)
 
 
-def test_maploop1_matches_generator():
+@pytest.mark.parametrize('name', ['MapSwarm1', 'MapReal1'])
+def test_generated_world_matches_generator(name):
     """The committed world must be exactly what its recorded seed generates."""
     worlds = os.path.join(HERE, '..', 'worlds')
-    with open(os.path.join(worlds, 'MapLoop1.sdf'), encoding='utf-8') as f:
+    with open(os.path.join(worlds, f'{name}.sdf'), encoding='utf-8') as f:
         text = f.read()
-    match = re.search(r'seed=(\d+) size=(\d+) loops=(\d+) walls=(yes|no)', text)
+    match = re.search(r'seed=(\d+) size=(\d+) loops=(\d+) walls=(yes|no)( goals=2)?', text)
     seed, size, loops = (int(match.group(k)) for k in (1, 2, 3))
-    maze = maze_gen.generate(seed, size, loops)
-    assert to_sdf(maze, 'MapLoop1', walls=match.group(4) == 'yes') == text
-    with open(os.path.join(worlds, 'MapLoop1_answer.svg'), encoding='utf-8') as f:
+    maze = maze_gen.generate(seed, size, loops, goals=2 if match.group(5) else 1)
+    assert to_sdf(maze, name, walls=match.group(4) == 'yes') == text
+    with open(os.path.join(worlds, f'{name}_answer.svg'), encoding='utf-8') as f:
         assert to_svg(maze) == f.read()
+
+
+def test_second_goal_leaves_the_maze_unchanged():
+    one, two = maze_gen.generate(5, 12, 4), maze_gen.generate(5, 12, 4, goals=2)
+    assert (one.edges, one.start, one.goal) == (two.edges, two.start, two.goal)
+    assert one.goal2 is None
+
+
+def test_second_goal_on_bottom_row_away_from_start_and_goal():
+    for seed in range(30):
+        m = maze_gen.generate(seed, 12, 4, goals=2)
+        c, r = m.goal2
+        assert r == 11 and 1 <= c <= 10
+        for other in (m.start, m.goal):
+            assert abs(c - other[0]) + abs(r - other[1]) >= 3
+        assert m.goal2 not in dead_ends(m)  # its parking line continues it
+        assert shortest_path_len(m, m.start, m.goal2) > 0
+
+
+def test_second_goal_area_points_south():
+    m = maze_gen.generate(5, 12, 4, goals=2)
+    root = ET.fromstring(to_sdf(m, 'X'))
+    hx, hy = cell_xy(m, m.goal2)
+    assert pose_of(root, 'goal_plate_2')[:2] == pytest.approx((hx, hy - 0.775))
+    assert pose_of(root, 'goal_parking_line_2')[:2] == pytest.approx((hx, hy - 0.70))
+    sizes = {v.get('name'): [float(t) for t in v.find('geometry/box/size').text.split()]
+             for v in root.iter('visual') if v.find('geometry/box/size') is not None}
+    assert sizes['goal_plate_2'][:2] == pytest.approx([0.30, 1.35])
+    assert sizes['goal_parking_line_2'][:2] == pytest.approx([0.025, 1.42])
+    assert 'goals=2' in to_sdf(m, 'X').splitlines()[1]
+
+
+def test_bad_goal_count_rejected():
+    with pytest.raises(ValueError, match='goals'):
+        maze_gen.generate(5, 12, 4, goals=3)
 
 
 def test_svg_is_xml():

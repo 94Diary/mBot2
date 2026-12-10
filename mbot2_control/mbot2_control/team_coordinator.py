@@ -38,8 +38,14 @@ class TeamLedger(MapAssignmentsMixin, BranchRoutesMixin, EncountersMixin, GoalSt
                  GoalPlanMixin):
     """Shared, observation-based junction/branch ledger; no preloaded maze."""
 
-    def __init__(self, match_radius=MATCH_RADIUS_M, shortcut_seconds=SHORTCUT_SECONDS):
+    def __init__(self, match_radius=MATCH_RADIUS_M, shortcut_seconds=SHORTCUT_SECONDS,
+                 goal_count=1):
         self.match_radius = match_radius
+        # The world has this many goals. Every goal found is kept in ``goals``;
+        # ``goal`` stays None (the team keeps exploring) until all are found.
+        # Then each robot is routed to the goal nearest to it along the lines.
+        self.goal_count = max(1, int(goal_count))
+        self.goals = []
         # After the goal: how long each robot looks for a shortcut first.
         self.shortcut_seconds = shortcut_seconds
         self.goal_found_at = None
@@ -67,10 +73,12 @@ class TeamLedger(MapAssignmentsMixin, BranchRoutesMixin, EncountersMixin, GoalSt
         self.frontier_claims = {}
         # Trail before each granted request, restored if it is cancelled.
         self.request_trails = {}
-        # C2: unexplored branch the team reserved for each idle robot.
+        # Quests: unexplored branch the team reserved for each idle robot
+        # (robots in the start box leave only once they have one).
         self.assignments = {}
-        # Idle robot -> (unfinished junction ID, junction ID it waits at).
-        self.standby = {}
+        # Idle robots waiting near unfinished junctions (TOWARD_STANDBY):
+        # robot -> (unfinished junction ID, junction ID it waits at).
+        self.standby_claims = {}
         # Robots that have stood at a junction: the next one may leave START.
         self.junction_reached = set()
 
@@ -82,9 +90,11 @@ class TeamCoordinator(Node):
         self.run_started_at = datetime.now(timezone.utc).isoformat()
         self.declare_parameter('junction_match_radius', MATCH_RADIUS_M)
         self.declare_parameter('shortcut_explore_seconds', SHORTCUT_SECONDS)
+        self.declare_parameter('goal_count', 1)
         self.ledger = TeamLedger(
             float(self.get_parameter('junction_match_radius').value),
-            float(self.get_parameter('shortcut_explore_seconds').value))
+            float(self.get_parameter('shortcut_explore_seconds').value),
+            int(self.get_parameter('goal_count').value))
         qos = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                          reliability=ReliabilityPolicy.RELIABLE)
         self.decision_pub = self.create_publisher(String, '/maze_team/decision', qos)
@@ -163,7 +173,9 @@ class TeamCoordinator(Node):
                     # its own route in /maze_team/state (goal_plans).
                     self.ledger.begin_goal_plans(now)
                 self._publish_state()
-                self.get_logger().info(f"Goal reported by {report['robot']}")
+                self.get_logger().info(
+                    f"Goal reported by {report['robot']}: "
+                    f"{len(self.ledger.goals)}/{self.ledger.goal_count} found")
         except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
             self.get_logger().warning(f'Ignoring malformed team report: {exc}')
 

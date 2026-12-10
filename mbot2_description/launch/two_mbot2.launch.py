@@ -33,7 +33,7 @@ def robot_description(xacro_file, robot_name):
 
 
 def robot_actions(xacro_file, robot_name, x_position, y_position, yaw,
-                  start_controllers, delay_seconds, world_name):
+                  start_controllers, delay_seconds, world_name, goal_count=1):
     """คืน launch actions สำหรับ model, TF publisher, spawn และ controller."""
     description = robot_description(xacro_file, robot_name)
 
@@ -93,6 +93,7 @@ def robot_actions(xacro_file, robot_name, x_position, y_position, yaw,
                     'spawn_yaw': float(yaw),
                     'junction_color': 'black',  # junctions are plain lines; found by scanning
                     'goal_color': 'red',
+                    'goal_count': int(goal_count),
                 }],
             )],
         ),
@@ -135,6 +136,8 @@ def world_actions(context, start_controllers, headless):
     world_file = world['file']
     spawns = world_profiles.spawns_for(
         world, LaunchConfiguration('robot_count').perform(context))
+    goal_count = world_profiles.goal_count_for(
+        world, LaunchConfiguration('goal_count').perform(context))
 
     def gazebo(args, condition):
         return IncludeLaunchDescription(
@@ -151,6 +154,7 @@ def world_actions(context, start_controllers, headless):
              name='maze_team_coordinator', output='screen',
              # use_sim_time: the post-goal shortcut window counts sim seconds.
              parameters=[{'junction_match_radius': world['junction_match_radius'],
+                          'goal_count': goal_count,
                           'use_sim_time': True}],
              condition=IfCondition(start_controllers)),
     ]
@@ -158,7 +162,8 @@ def world_actions(context, start_controllers, headless):
         # หุ่นตัวหน้าต้องเริ่มก่อน (กฎปล่อยออกจากจุดเริ่มทีละตัว)
         actions.extend(robot_actions(xacro_file, *robot, start_controllers,
                                      delay_seconds=index * 8.0,
-                                     world_name=world['gz_name']))
+                                     world_name=world['gz_name'],
+                                     goal_count=goal_count))
 
     actions.append(Node(
         package='ros_gz_bridge', executable='parameter_bridge',
@@ -180,15 +185,23 @@ def generate_launch_description():
             'start_controllers', default_value='true',
             description='Start the coordinator and maze solvers automatically.'),
         DeclareLaunchArgument(
-            'robot_count', default_value='3',
-            description=f'Number of robots, 1 to {world_profiles.MAX_ROBOTS}.'),
+            'robot_count', default_value='',
+            description=f'Number of robots, 1 to {world_profiles.MAX_ROBOTS} '
+                        '(empty = the number recommended for the world: '
+                        'mbot2_seed7_maze 3, Map1_Walled 4, MapSwarm1 5, MapReal1 2).'),
         DeclareLaunchArgument(
             'headless', default_value='false',
             description='Run Gazebo server without the 3-D window.'),
         DeclareLaunchArgument(
             'world', default_value=world_profiles.DEFAULT_WORLD,
             description='World file name in mbot2_description/worlds without .sdf '
-                        '(mbot2_seed7_maze, Map1, Map1_Walled, Map2).'),
+                        '(mbot2_seed7_maze = easy, Map1_Walled = medium, MapSwarm1 = hard, '
+                        'MapReal1 = small map for the real robots).'),
+        DeclareLaunchArgument(
+            'goal_count', default_value='',
+            description='Number of goals in the world (empty = from the world profile; '
+                        'MapSwarm1 has 2). The team finds them all, then each robot goes '
+                        'to its nearest goal.'),
         SetEnvironmentVariable('RCUTILS_CONSOLE_OUTPUT_FORMAT', '{severity} {name}: {message}'),
         SetEnvironmentVariable('SDF_PATH', os.path.join(pkg_share, 'worlds')),
         OpaqueFunction(function=world_actions,

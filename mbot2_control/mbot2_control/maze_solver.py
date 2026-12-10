@@ -1,5 +1,6 @@
 """Experiment 1: follow a line, backtrack from walls, and leave digital trails."""
 
+import math
 import time
 import uuid
 
@@ -49,6 +50,7 @@ from .solver_parts.config import (  # noqa: F401 - public constants for callers
     ALIGN_TURN_GAIN,
     ALIGN_MAX_TURN,
     ALIGN_LOST_GRACE_SECONDS,
+    ALIGN_EXIT_HEADING_RAD,
     BRANCH_CAPTURE_SPEED,
     BRANCH_CAPTURE_IGNORE_M,
     BRANCH_CAPTURE_MAX_M,
@@ -83,12 +85,15 @@ from .solver_parts.config import (  # noqa: F401 - public constants for callers
     HEAD_ON_FALLBACK_SECONDS,
     START_LEADER_AHEAD_M,
     START_LEADER_SIDE_M,
-    START_GATE_TIMEOUT_SECONDS,
     CLEAR_AHEAD_M,
     CLEAR_SIDE_M,
     PEER_WAIT_TURN_BACK_SECONDS,
+    LOST_PEER_WAIT_SECONDS,
+    LOST_STALL_SECONDS,
+    LOST_RETRY_LIMIT,
     HOLD_TIMEOUT_SECONDS,
     HIDE_DEPTH_M,
+    DODGE_WAIT_SECONDS,
     SEARCH,
     FOLLOW,
     APPROACH_JUNCTION,
@@ -111,6 +116,10 @@ from .solver_parts.config import (  # noqa: F401 - public constants for callers
     HOLDING,
     GOAL_PARKING,
     PIVOTING_STATES,
+    ROUTE_ARC,
+    GOAL_TURN_BACK_LIMIT,
+    GOAL_TURN_BACK_WINDOW_M,
+    QUEST_TURN_BACK_GAP_M,
     angle_difference,
 )
 
@@ -138,6 +147,10 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.declare_parameter('spawn_yaw', 0.0)
         self.declare_parameter('junction_color', 'yellow')
         self.declare_parameter('goal_color', 'green')
+        # Goals in the world. Until this many are known the robot does not
+        # park at one: it reports it, turns round and helps find the rest.
+        self.declare_parameter('goal_count', 1)
+        self.goal_count = max(1, int(self.get_parameter('goal_count').value))
         # True: C4 (team arbitrates, loser hides in a side branch).
         # False: the robot without priority turns round and drives back.
         self.declare_parameter('head_on_hiding', False)
@@ -162,15 +175,18 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.active_team_branch = None
         self.active_junction_world = None
         self.team_goal = None
+        self.team_goals = []  # every goal the team knows: [{'x', 'y', 'robot'}]
         self.team_routing_revision = None
         self.team_peers = {}
         self.team_nodes = []  # shared map from /maze_team/state
         self.head_on_wait = None  # {'peer', 'since'} while the team decides
         self.head_on_fallback_until = {}
         self.peer_wait = None  # {'peer', 'since'} while stopped behind a teammate
-        self.start_leader = None  # robot in front in the start box
+        self.start_role = None  # 'leader' or 'quest' once decided in the start box
         self.start_gate_open = False
-        self.start_gate_since = 0.0
+        self.team_assignment = None  # this robot's quest from /maze_team/state
+        self.quest_turned_for = None  # quest junction already acted on (turned back or not needed)
+        self.last_team_turn_back_at = -math.inf  # distance_total at the last quest turn-back
         self.clearance_peer = None  # {'peer', 'since'} while stopped for a teammate
         # Turned away from a wall or a scanned dead end and not yet back at a
         # junction: the corridor behind has no room, so never turn into it.
@@ -178,7 +194,8 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         # Must turn round for a teammate but one is close behind: until this
         # time the POSE asks the one behind to turn first (it may be a queue).
         self.back_out_until = 0.0
-        self.goal_reported = False
+        self.reported_goals = []  # world (x, y) of the goals this robot reported
+        self.leaving_goal = None  # world (x, y) of the goal it is driving out of
         self.ahead_request = None  # {'node', 'request_id'}: asked before arriving
         self.await_ahead_choice = False
         self.park_start_distance = 0.0
@@ -194,6 +211,7 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.goal_route_active = False
         self.goal_turn_hold_until = 0.0
         self.escape_cleared = False
+        self.dodge_last = None      # {peer, distance_total} of the last head-on dodge
         self.team_route_order = None
         self.team_route_order_local = False
         self.last_team_pose_at = 0.0
@@ -260,6 +278,8 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.branch_angle = 0.0
         self.branch_target_yaw = None
         self.center_start = None
+        self.stuck_since = None  # (pose, time) a centring/scan/turn last made headway
+        self.wall_backoff_until = 0.0  # reversing off a wall until then
         self.center_heading = None
         self.turn_target = None
         self.turn_after = None
@@ -288,6 +308,8 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.scan_from_line_end = False
         self.scan_hit_world = None
         self.trigger_resume_distance = 0.0
+        self.junction_turn_xy = None  # axle where the last junction turn ended
+        self.uturn_to_node = None  # odom point to centre back on after a U-turn
         self.scan_pending = False
         self.center_on_axle = False  # black mode: pivot where the scan pivoted
         self.scan_pivot = None
@@ -314,6 +336,29 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.scan_last_yaw = 0.0
         self.scan_saw_black = False
         self.line_search_given_up = False
+        # Stuck while lost: last pose that counted as moving, when, the
+        # back-off under way ({'from', 'until'}) and retries at this spot.
+        self.lost_progress_pose = None
+        self.lost_progress_at = None
+        self.lost_back_off = None
+        self.lost_retries = 0
+        # Where this run of line losses began, and losses there since.
+        self.lost_cycle_origin = None
+        # The planned-turn arc under way (see team_motion._begin_route_arc).
+        self.route_arc = None
+        # Where (distance_total) the goal plan last turned this robot round.
+        self.goal_turn_backs = []
+        self.goal_turn_back_ignored = False
+        self.lost_cycles = 0
+        self.team_line_hint = None
+        # Black seen off the recorded heading but not straight back, and
+        # whether the second sweep may take such a line (see line_navigation).
+        self.scan_saw_side_black = False
+        self.line_lost_any_heading = False
+        # Where a turn ended and the heading it aimed for: the line to find
+        # if no sensor sees black once the turn is done.
+        self.reacquire_anchor = None
+        self.align_guard = None  # turn target kept while squaring up after a turn
         self.trail_id = 0
         self.trail_start_distance = 0.0
         self.last_trail_update = 0.0

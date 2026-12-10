@@ -76,6 +76,37 @@ class GoalPlanTest(unittest.TestCase):
                          [(step['node'], step['exit_dir']) for step in plan['route']])
         self.assertAlmostEqual(2.6, plan['distance'], places=2)
 
+    def stale_trail_map(self):
+        """W -east- J, J -south- D (dead end), J -north- GOAL; trail still W->J."""
+        w, j = self.node(-0.8, 0, 'CORNER'), self.node(0, 0)
+        d, goal = self.node(0, -0.8, 'DEAD_END'), self.node(0, 0.8, 'GOAL')
+        self.join(w, EAST, j, WEST)
+        self.join(j, SOUTH, d, NORTH)
+        self.join(j, NORTH, goal, SOUTH)
+        self.pose('mbot2', 0.0, 0.8)
+        self.ledger.goal = {'robot': 'mbot2', 'x': 0.0, 'y': 0.8}
+        self.ledger.trails['mbot1'] = (w['id'], EAST)  # never moved on at J
+        return w, j, d, goal
+
+    def test_plan_comes_from_the_leg_the_robot_is_on_not_a_stale_trail(self):
+        # MapSwarm1 run_p38 r2: mbot5 drove J28-J41 (north-south) with its
+        # trail still on J27-J28 (east-west); heading square to that leg
+        # flipped its plan with every wobble: 30 turn-backs in 80 s.
+        w, j, d, goal = self.stale_trail_map()
+        plans = []
+        for heading in (-math.pi / 2 + 0.07, -math.pi / 2 - 0.07):
+            self.pose('mbot1', 0.0, -0.4, state='FOLLOW', heading=heading)
+            best = self.ledger.best_goal_route('mbot1', 10.0)
+            plans.append((best['route'][0]['node'], best['turn_back']))
+        # Driving south toward the dead end: back north through J, always.
+        self.assertEqual([(j['id'], True)] * 2, plans)
+
+    def test_no_turn_back_when_heading_is_square_to_the_leg(self):
+        w, j, d, goal = self.stale_trail_map()
+        # On the W-J leg its trail names, but facing across it (a sweep).
+        self.pose('mbot1', -0.4, 0.0, state='FOLLOW', heading=math.pi / 2 + 0.1)
+        self.assertFalse(self.ledger.best_goal_route('mbot1', 10.0)['turn_back'])
+
     def test_route_uses_merged_map_of_all_robots(self):
         # mbot3 mapped a loop A-north -> C -> D -> goal the finder never drove.
         s, a, b, goal = self.tree()
@@ -135,7 +166,8 @@ class GoalPlanTest(unittest.TestCase):
         self.ledger.trails['mbot1'] = (s['id'], EAST)
         self.ledger.begin_goal_plans(10.0)
         result = self.ask('mbot1', b, 0.0, [EAST, WEST], now=11.0)
-        self.assertEqual('ROUTE_TO_GOAL', result['reason'])
+        # The window ends here and the plan's exit is the answer (same way).
+        self.assertIn(result['reason'], ('ROUTE_TO_GOAL', 'PLANNED_ROUTE'))
         self.assertEqual(EAST, result['direction'])
         self.assertEqual('ROUTE', self.ledger.plans['mbot1']['phase'])
         self.assertEqual('NO_SHORTCUT_HERE', self.ledger.plans['mbot1']['reason'])
@@ -162,6 +194,45 @@ class GoalPlanTest(unittest.TestCase):
         self.tick(30.0)
         self.assertFalse(self.ledger.plans['mbot1']['turn_back'])
 
+    def routed(self, robot, x, y, heading, returning):
+        fields = {'heading': heading, 'returning': returning, 'state': 'RETURNING'}
+        self.pose(robot, x, y, **fields)
+        self.ledger.begin_goal_plans(10.0)
+        self.tick(30.0, **{robot: fields})
+        return self.ledger.plans[robot]
+
+    def test_robot_driving_out_of_a_dead_end_is_not_turned_back(self):
+        # run_p30 mbot3: out of the dead end below J91 with returning=True,
+        # the team took it as driving INTO the dead end and turned it round.
+        s, a, b, goal = self.tree()
+        dead = self.node(1, -0.6, 'DEAD_END')
+        self.join(b, SOUTH, dead, NORTH)
+        b['branches'][SOUTH]['status'] = 'BLOCKED'
+        self.ledger.trails['mbot1'] = (dead['id'], NORTH)
+        plan = self.routed('mbot1', 1.0, -0.3, math.pi / 2, True)
+        self.assertFalse(plan['turn_back'])
+        self.assertEqual([b['id']], [step['node'] for step in plan['route']])
+
+    def test_robot_driving_into_a_dead_end_is_turned_back(self):
+        s, a, b, goal = self.tree()
+        dead = self.node(1, -0.6, 'DEAD_END')
+        self.join(b, SOUTH, dead, NORTH)
+        self.ledger.trails['mbot1'] = (dead['id'], NORTH)
+        self.assertTrue(self.routed('mbot1', 1.0, -0.3, -math.pi / 2, True)['turn_back'])
+
+    def test_robot_past_a_corner_turns_back_by_heading_not_flag(self):
+        # run_p30 mbot4: west past corner J12 (returning=True) while the goal
+        # lies back east through J12: it must turn round; heading east it
+        # must not, whatever the flag says.
+        s, a, b, goal = self.tree()
+        corner = self.node(1, 1, 'CORNER')
+        self.join(b, NORTH, corner, SOUTH)
+        top = self.node(0, 1)
+        self.join(corner, WEST, top, EAST)
+        self.ledger.trails['mbot1'] = (corner['id'], WEST)
+        self.assertTrue(self.routed('mbot1', 0.5, 1.0, math.pi, True)['turn_back'])
+        self.assertFalse(self.routed('mbot1', 0.5, 1.0, 0.0, True)['turn_back'])
+
     def test_unconnected_robot_gets_no_route_until_map_joins(self):
         s, a, b, goal = self.tree()
         lone = self.node(-3, -3)
@@ -187,13 +258,13 @@ class GoalPlanTest(unittest.TestCase):
         self.assertEqual('EXPLORE', state['goal_plans']['mbot1']['phase'])
         self.assertAlmostEqual(14.0, state['goal_plans']['mbot1']['explore_left'])
 
-    def test_default_window_is_twenty_seconds(self):
+    def test_default_window_is_ten_seconds(self):
         self.ledger = TeamLedger(match_radius=0.25)
         self.tree()
         self.ledger.begin_goal_plans(10.0)
-        self.tick(29.0)
+        self.tick(19.0)
         self.assertEqual('EXPLORE', self.ledger.plans['mbot1']['phase'])
-        self.tick(30.5)
+        self.tick(20.5)
         self.assertEqual('EXPLORE_TIME_UP', self.ledger.plans['mbot1']['reason'])
 
     def test_window_counts_the_ros_clock_not_the_ledger_clock(self):
@@ -285,6 +356,80 @@ class MissedJunctionTest(unittest.TestCase):
         led.report_node({'robot': 'r2', 'kind': 'CORNER', 'x': 0.6, 'y': -1.8,
                          'approach_heading': 0.0, 'exit_heading': -math.pi / 2}, 4.0)
         self.assertEqual(1, len(led.link_conflicts))
+
+
+class MultiGoalTest(unittest.TestCase):
+    """A world with goal_count goals: find all, then each to its nearest."""
+
+    def setUp(self):
+        self.ledger = TeamLedger(match_radius=0.25, shortcut_seconds=15.0, goal_count=2)
+
+    def goal(self, robot, x, y, heading=0.0):
+        self.ledger.set_goal({'robot': robot, 'x': x, 'y': y, 'approach_heading': heading})
+
+    def test_first_goal_does_not_end_the_search(self):
+        self.goal('mbot1', 2.0, 0.0)
+        self.assertIsNone(self.ledger.goal)  # one of two: everyone keeps exploring
+        self.ledger.begin_goal_plans(10.0)
+        self.assertEqual({}, self.ledger.plans)
+        state = self.ledger.snapshot(10.0)
+        self.assertEqual(2, state['goal_count'])
+        self.assertEqual(1, len(state['goals']))
+
+    def test_same_goal_twice_counts_once(self):
+        self.goal('mbot1', 2.0, 0.0)
+        self.goal('mbot2', 2.2, 0.1)  # first saw it a little further in
+        self.assertIsNone(self.ledger.goal)
+        self.assertEqual(1, len(self.ledger.goals))
+        kinds = [n['kind'] for n in self.ledger.junctions.values()]
+        self.assertEqual(1, kinds.count('GOAL'))
+
+    def test_last_goal_found_starts_routing(self):
+        self.goal('mbot1', 2.0, 0.0)
+        self.goal('mbot2', -2.0, 0.0, heading=math.pi)
+        self.assertEqual('mbot2', self.ledger.goal['robot'])  # it parks there
+        kinds = [n['kind'] for n in self.ledger.junctions.values()]
+        self.assertEqual(2, kinds.count('GOAL'))
+
+    def test_finder_leaving_a_goal_comes_out_the_way_it_went_in(self):
+        a = self.ledger._junction(1.0, 0.0)
+        self.ledger._branch(a, EAST, 0.0)
+        self.ledger.trails['mbot1'] = (a['id'], EAST)
+        self.goal('mbot1', 2.0, 0.0, heading=0.0)
+        goal = next(n for n in self.ledger.junctions.values() if n['kind'] == 'GOAL')
+        self.assertEqual((goal['id'], WEST), self.ledger.trails['mbot1'])
+        self.assertEqual(goal['id'], a['branches'][EAST]['leads_to']['node'])
+
+    def test_each_robot_is_routed_to_its_nearest_goal(self):
+        # G1 - A - B - C - G2 on one line; mbot3 near A, mbot1 near C.
+        led = self.ledger
+        nodes = [led._junction(float(x), 0.0) for x in (-1, 0, 1)]
+        g1 = led._junction(-2.0, 0.0, 'GOAL')
+        g2 = led._junction(2.0, 0.0, 'GOAL')
+        chain = [g1] + nodes + [g2]
+        for left, right in zip(chain, chain[1:]):
+            led._branch(left, EAST, 0.0)['leads_to'] = {'node': right['id'], 'enter_dir': WEST}
+            led._branch(right, WEST, math.pi)['leads_to'] = {'node': left['id'],
+                                                             'enter_dir': EAST}
+        led.goals = [{'robot': 'mbot2', 'x': -2.0, 'y': 0.0},
+                     {'robot': 'mbot2', 'x': 2.0, 'y': 0.0}]
+        led.goal = dict(led.goals[1])
+        led.update_pose({'robot': 'mbot3', 'x': -0.9, 'y': 0.0, 'state': 'FOLLOW'}, 10.0)
+        led.update_pose({'robot': 'mbot1', 'x': 0.9, 'y': 0.0, 'state': 'FOLLOW'}, 10.0)
+        led.trails['mbot3'] = (nodes[1]['id'], WEST)   # driving west from B
+        led.trails['mbot1'] = (nodes[1]['id'], EAST)   # driving east from B
+        led.begin_goal_plans(10.0)
+        for robot in ('mbot1', 'mbot3'):
+            led.plans[robot]['explore_until'] = 0.0
+        led.update_goal_plans(11.0)
+        self.assertEqual(g1['id'], self._end(led.plans['mbot3']))
+        self.assertEqual(g2['id'], self._end(led.plans['mbot1']))
+        self.assertAlmostEqual(1.1, led.plans['mbot3']['distance'], places=2)
+
+    def _end(self, plan):
+        last = plan['route'][-1]
+        node = self.ledger.junctions[last['node']]
+        return node['branches'][last['exit_dir']]['leads_to']['node']
 
 
 if __name__ == '__main__':

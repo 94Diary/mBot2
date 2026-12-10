@@ -48,6 +48,14 @@ class TeamMapTest(unittest.TestCase):
         self.assertEqual(j2['id'], self.leads(corner, NORTH)['node'])
         self.assertEqual(corner['id'], self.leads(j2, direction_key(-math.pi / 2))['node'])
 
+    def test_way_off_a_node_is_the_last_one_not_a_side_arm_it_hid_in(self):
+        # Head-on dodge: in and out of the north arm, then on east. The link
+        # made at the next node must start from J's east arm, not north.
+        j1, _ = self.junction('mbot1', 0.0, 0.0, 0.0, 0.0)
+        for x, y in ((0.0, 0.0), (0.0, 0.3), (0.0, 0.01), (0.3, 0.0)):
+            self.ledger.update_pose({'robot': 'mbot1', 'x': x, 'y': y}, 10.0)
+        self.assertEqual((j1['id'], EAST), self.ledger._physical_trail('mbot1', None))
+
     def test_dead_end_node_and_blocked_branch(self):
         j1, result = self.junction('mbot1', 0.0, 0.0, 0.0, 0.0)
         self.ledger.block_branch({'robot': 'mbot1', 'junction_id': result['junction_id'],

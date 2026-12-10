@@ -15,6 +15,10 @@ from .config import (
     KNOWN_NODE_RADIUS_M,
     TEAM_MAP_FRESH_SECONDS,
     DRIVEOVER_MIN_STRONG,
+    KNOWN_LINK_END_M,
+    KNOWN_LINK_LATERAL_M,
+    KNOWN_LINK_HEADING_RAD,
+    KNOWN_ARM_TOLERANCE_RAD,
     FOLLOW,
     JUNCTION_PAUSE,
     JUNCTION_SCAN,
@@ -134,6 +138,15 @@ class JunctionMappingMixin:
             along = dx * math.cos(yaw) + dy * math.sin(yaw)
             lateral = abs(-dx * math.sin(yaw) + dy * math.cos(yaw))
             if 0.05 <= along <= LOOKAHEAD_M and lateral <= 0.05:
+                # Only a junction whose line reaches us: it has an arm facing
+                # this robot. Map1_Walled p37: a dead end and a wall lay
+                # between mbot2 and J63 0.4 m ahead; asking linked them in the
+                # team map, and every goal route ran into that wall.
+                if not any(abs(angle_difference(
+                        branch.get('heading', int(key) * math.pi / 2), yaw + math.pi))
+                        <= KNOWN_ARM_TOLERANCE_RAD
+                        for key, branch in node['branches'].items()):
+                    continue
                 # Asking ahead commits a branch in the ledger. Leave unfinished
                 # work available to any teammate already at this junction.
                 if any(branch.get('leads_to') is None and branch['status'] != 'BLOCKED'
@@ -188,11 +201,20 @@ class JunctionMappingMixin:
         self.ahead_request = None
         self.trigger_resume_distance = self.distance_total + JUNCTION_ESCAPE_DISTANCE_M
         center = self.outer_hit_position
+        sides = set(self.outer_hit_sides)
         if self.team_choice is not None and self._apply_team_choice():
             if abs(self.branch_angle) <= TURN_TOLERANCE_RAD:
                 self.branch_target_yaw = None
                 self.get_logger().info(f"ผ่าน J{node['id']} ตรงไปโดยไม่หยุด")
                 self.outer_hit_position = None
+                return True
+            # Asked ahead only where every arm is mapped: the way out is
+            # known, so turn onto it as one arc instead of stopping.
+            exit_heading = self._world_pose()[2] + self.branch_angle
+            if self._arc_round_known(node, exit_heading, sides):
+                self.branch_target_yaw = None
+                self.get_logger().info(
+                    f"J{node['id']} ทางที่ทีมรู้แล้ว: เลี้ยวโค้งเลย ไม่หยุดจัดตัว")
                 return True
             self.await_ahead_choice = False
         else:
@@ -252,10 +274,35 @@ class JunctionMappingMixin:
                 'ทางหลบไม่ตรงกับแผนที่: เลิกหลบ ใช้การสแกนปกติ; '
                 f'pivot=({px:.2f},{py:.2f}) matched={node and node["id"]} '
                 f'next={self.route_steps[:1]} near={near}')
-            self.escape = None
-            self.route_steps = []
+            if self.escape.get('local'):
+                self._drop_dodge()  # the route and the direction of travel come back
+            else:
+                self.escape = None
+                self.route_steps = []
+        if (not self.scan_from_line_end and self.escape is None
+                and self.scan_hits['straight'] and self.scan_sides
+                and all(self.hit_frames[side][0] == 0 for side in self.scan_sides)):
+            link = self._known_link_midway(self.scan_pivot_world)
+            if link is not None:
+                self.get_logger().info(
+                    f'เซนเซอร์นอกแค่เฉียดเส้นกลางทางที่ทีมรู้แล้ว (J{link[0]}-J{link[1]}): '
+                    'ไม่ใช่แยก วิ่งต่อไม่หมุนสแกน')
+                self.trigger_resume_distance = (self.distance_total +
+                                                JUNCTION_ESCAPE_DISTANCE_M)
+                self._start_turn(0.0, RETURNING if self.scan_returning else FOLLOW,
+                                 'CORNER')
+                return
         known = (None if self.scan_from_line_end
                  else self._known_node(self.scan_pivot_world))
+        missing = known is not None and self._arm_missing_from(known)
+        if missing:
+            # The sensors see an arm the team map lacks: a junction that an
+            # earlier pass took for a corner (Map1_Walled p36: J104 missed the
+            # arm to the goal, and every later robot trusted the map). Sweep
+            # for real; asking there turns the corner into a junction.
+            self.get_logger().warning(
+                f"J{known['id']} ในแผนที่ทีมไม่มีทาง{missing}ที่เซนเซอร์เห็น: สแกนจริง")
+            known = None
         if known is not None:
             # The team already mapped this place: use its exits, no sweep.
             world_h0 = self._world_pose()[2]
@@ -364,6 +411,59 @@ class JunctionMappingMixin:
             if distance <= KNOWN_NODE_RADIUS_M and (best is None or distance < best[0]):
                 best = (distance, node)
         return best[1] if best else None
+
+    def _arm_missing_from(self, known):
+        """Thai name of an arm the sensors clearly see but the team node lacks."""
+        # Clear evidence only: the inner sensors on a line straight ahead
+        # with the axle on the node (a corner has no line there), or an outer
+        # sensor that crossed a side arm together with both inner sensors.
+        world_h0 = self._world_pose()[2]
+        headings = [branch.get('heading', int(key) * math.pi / 2)
+                    for key, branch in known['branches'].items()]
+
+        def mapped(offset):
+            return any(abs(angle_difference(h, world_h0 + offset)) <= KNOWN_ARM_TOLERANCE_RAD
+                       for h in headings)
+        if self.scan_hits['straight'] and not mapped(0.0):
+            return 'ตรง'
+        for side, offset, name in (('left', math.pi / 2, 'ซ้าย'),
+                                   ('right', -math.pi / 2, 'ขวา')):
+            if (side in self.scan_sides
+                    and self.hit_frames[side][0] >= DRIVEOVER_MIN_STRONG
+                    and not mapped(offset)):
+                return name
+        return None
+
+    def _known_link_midway(self, world_xy):
+        """(a, b) ids of the mapped line under world_xy, away from both ends."""
+        # Corners are nodes, so every link between two known nodes is one
+        # straight piece of line. Arms only branch off at nodes: in the middle
+        # of a known link there is nothing to scan for.
+        if (not self.team_enabled or world_xy is None or
+                time.monotonic() - self.last_team_state_at > TEAM_MAP_FRESH_SECONDS):
+            return None
+        x, y = world_xy
+        if any(math.hypot(node['x'] - x, node['y'] - y) < KNOWN_LINK_END_M
+               for node in self.team_nodes):
+            return None
+        nodes = {node['id']: node for node in self.team_nodes}
+        yaw = self._world_pose()[2]
+        for node in self.team_nodes:
+            for branch in node.get('branches', {}).values():
+                other = nodes.get((branch.get('leads_to') or {}).get('node'))
+                if other is None:
+                    continue
+                dx, dy = other['x'] - node['x'], other['y'] - node['y']
+                length = math.hypot(dx, dy)
+                if length < 2 * KNOWN_LINK_END_M:
+                    continue
+                along = ((x - node['x']) * dx + (y - node['y']) * dy) / length
+                lateral = abs(-(x - node['x']) * dy + (y - node['y']) * dx) / length
+                skew = abs(angle_difference(yaw, math.atan2(dy, dx)))
+                if (0.0 < along < length and lateral <= KNOWN_LINK_LATERAL_M
+                        and min(skew, math.pi - skew) <= KNOWN_LINK_HEADING_RAD):
+                    return node['id'], other['id']
+        return None
 
     def _finish_junction_scan(self):
         exits = {name: sum(angles) / len(angles)
