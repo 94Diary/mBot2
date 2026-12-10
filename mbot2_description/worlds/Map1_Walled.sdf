@@ -29,9 +29,9 @@
     <model name="ground_plane">
       <static>true</static>
       <link name="link">
-        <collision name="collision"><geometry><plane><normal>0 0 1</normal><size>8.4 8.4</size></plane></geometry></collision>
+        <collision name="collision"><geometry><plane><normal>0 0 1</normal><size>9.6 9.6</size></plane></geometry></collision>
         <visual name="visual">
-          <geometry><plane><normal>0 0 1</normal><size>8.4 8.4</size></plane></geometry>
+          <geometry><plane><normal>0 0 1</normal><size>9.6 9.6</size></plane></geometry>
           <material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse></material>
         </visual>
       </link>
@@ -761,8 +761,13 @@
         <visual name="ln228"><pose>3.000 -1.600 0.002 0 0 0</pose><geometry><box><size>0.025 0.425 0.001</size></box></geometry><material><ambient>0 0 0 1</ambient><diffuse>0 0 0 1</diffuse></material></visual>
         <visual name="ln229"><pose>3.000 -2.000 0.002 0 0 0</pose><geometry><box><size>0.025 0.425 0.001</size></box></geometry><material><ambient>0 0 0 1</ambient><diffuse>0 0 0 1</diffuse></material></visual>
         <visual name="ln230"><pose>3.000 -2.800 0.002 0 0 0</pose><geometry><box><size>0.025 0.425 0.001</size></box></geometry><material><ambient>0 0 0 1</ambient><diffuse>0 0 0 1</diffuse></material></visual>
-        <visual name="start_plate"><pose>-3.000 3.000 0.0040 0 0 0</pose><geometry><box><size>0.25 0.25 0.001</size></box></geometry><material><ambient>0 0.65 1 1</ambient><diffuse>0 0.65 1 1</diffuse></material></visual>
-        <visual name="goal_plate"><pose>3.000 -3.000 0.0040 0 0 0</pose><geometry><box><size>0.25 0.25 0.001</size></box></geometry><material><ambient>0.9 0.1 0.1 1</ambient><diffuse>0.9 0.1 0.1 1</diffuse></material></visual>
+
+        <!-- start pen 1.25 m: 5 robots in a row on the lead-in line -->
+        <visual name="start_plate"><pose>-3.525 3.000 0.0040 0 0 0</pose><geometry><box><size>1.250 0.300 0.001</size></box></geometry><material><ambient>0 0.65 1 1</ambient><diffuse>0 0.65 1 1</diffuse></material></visual>
+        <visual name="start_lead_in"><pose>-3.515 3.000 0.0045 0 0 0</pose><geometry><box><size>1.270 0.025 0.001</size></box></geometry><material><ambient>0 0 0 1</ambient><diffuse>0 0 0 1</diffuse></material></visual>
+        <!-- goal strip 1.35 m: 5 robots queue on red along the parking line -->
+        <visual name="goal_plate"><pose>3.775 -3.000 0.0040 0 0 0</pose><geometry><box><size>1.350 0.300 0.001</size></box></geometry><material><ambient>0.9 0.1 0.1 1</ambient><diffuse>0.9 0.1 0.1 1</diffuse></material></visual>
+        <visual name="goal_parking_line"><pose>3.700 -3.000 0.0045 0 0 0</pose><geometry><box><size>1.420 0.025 0.001</size></box></geometry><material><ambient>0 0 0 1</ambient><diffuse>0 0 0 1</diffuse></material></visual>
       </link>
     </model>
   </world>

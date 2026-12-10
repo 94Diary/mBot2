@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
@@ -30,13 +31,27 @@ from .coordinator_parts.map_assignments import MapAssignmentsMixin
 from .coordinator_parts.branch_routes import BranchRoutesMixin
 from .coordinator_parts.encounters import EncountersMixin
 from .coordinator_parts.goal_state import GoalStateMixin
+from .coordinator_parts.goal_plan import GoalPlanMixin, SHORTCUT_SECONDS
 
 
-class TeamLedger(MapAssignmentsMixin, BranchRoutesMixin, EncountersMixin, GoalStateMixin):
+class TeamLedger(MapAssignmentsMixin, BranchRoutesMixin, EncountersMixin, GoalStateMixin,
+                 GoalPlanMixin):
     """Shared, observation-based junction/branch ledger; no preloaded maze."""
 
-    def __init__(self, match_radius=MATCH_RADIUS_M):
+    def __init__(self, match_radius=MATCH_RADIUS_M, shortcut_seconds=SHORTCUT_SECONDS,
+                 goal_count=1):
         self.match_radius = match_radius
+        # The world has this many goals. Every goal found is kept in ``goals``;
+        # ``goal`` stays None (the team keeps exploring) until all are found.
+        # Then each robot is routed to the goal nearest to it along the lines.
+        self.goal_count = max(1, int(goal_count))
+        self.goals = []
+        # After the goal: how long each robot looks for a shortcut first.
+        self.shortcut_seconds = shortcut_seconds
+        self.goal_found_at = None
+        # Clock for the post-goal shortcut window (see goal_plan.py); None = use now.
+        self.window_now = None
+        self.plans = {}
         self.junctions = {}
         self.next_junction_id = 1
         self.next_route_order = 1
@@ -58,8 +73,12 @@ class TeamLedger(MapAssignmentsMixin, BranchRoutesMixin, EncountersMixin, GoalSt
         self.frontier_claims = {}
         # Trail before each granted request, restored if it is cancelled.
         self.request_trails = {}
-        # C2: unexplored branch the team reserved for each idle robot.
+        # Quests: unexplored branch the team reserved for each idle robot
+        # (robots in the start box leave only once they have one).
         self.assignments = {}
+        # Idle robots waiting near unfinished junctions (TOWARD_STANDBY):
+        # robot -> (unfinished junction ID, junction ID it waits at).
+        self.standby_claims = {}
         # Robots that have stood at a junction: the next one may leave START.
         self.junction_reached = set()
 
@@ -70,14 +89,22 @@ class TeamCoordinator(Node):
         self.run_id = uuid.uuid4().hex
         self.run_started_at = datetime.now(timezone.utc).isoformat()
         self.declare_parameter('junction_match_radius', MATCH_RADIUS_M)
+        self.declare_parameter('shortcut_explore_seconds', SHORTCUT_SECONDS)
+        self.declare_parameter('goal_count', 1)
         self.ledger = TeamLedger(
-            float(self.get_parameter('junction_match_radius').value))
+            float(self.get_parameter('junction_match_radius').value),
+            float(self.get_parameter('shortcut_explore_seconds').value),
+            int(self.get_parameter('goal_count').value))
         qos = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                          reliability=ReliabilityPolicy.RELIABLE)
         self.decision_pub = self.create_publisher(String, '/maze_team/decision', qos)
         self.state_pub = self.create_publisher(String, '/maze_team/state', qos)
         self.create_subscription(String, '/maze_team/report', self._on_report, 50)
-        self.create_timer(0.5, self._publish_state)
+        # Wall clock even with use_sim_time: robots judge the team map fresh
+        # by wall time (TEAM_MAP_FRESH_SECONDS = 1.0), and at 0.36x real time
+        # a sim-time 0.5 s timer would publish only every ~1.4 s.
+        self.create_timer(0.5, self._publish_state,
+                          clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.get_logger().info('Team coordinator ready: branch reservations and shared goal')
 
     def _publish_orders(self, orders):
@@ -98,6 +125,7 @@ class TeamCoordinator(Node):
             report = json.loads(msg.data)
             kind = report['type']
             now = time.monotonic()
+            self.ledger.window_now = self._window_now()
             if kind == 'POSE':
                 self.ledger.update_pose(report, now)
                 self._publish_orders(self.ledger.check_clear(now))
@@ -135,18 +163,38 @@ class TeamCoordinator(Node):
                 for line in self.ledger.link_conflicts[conflicts:]:
                     self.get_logger().warning(f'map link ignored: {line}')
                 self._publish_state()
+            elif kind == 'ROUTE_STEP':
+                self.ledger.route_step(report)
             elif kind == 'GOAL':
                 first = self.ledger.goal is None
                 self.ledger.set_goal(report)
                 if first:
-                    for order in self.ledger.goal_routes(now):
-                        self._publish(self.decision_pub, order)
+                    # Every robot explores briefly for a shortcut, then gets
+                    # its own route in /maze_team/state (goal_plans).
+                    self.ledger.begin_goal_plans(now)
                 self._publish_state()
-                self.get_logger().info(f"Goal reported by {report['robot']}")
+                self.get_logger().info(
+                    f"Goal reported by {report['robot']}: "
+                    f"{len(self.ledger.goals)}/{self.ledger.goal_count} found")
         except (KeyError, ValueError, TypeError, json.JSONDecodeError) as exc:
             self.get_logger().warning(f'Ignoring malformed team report: {exc}')
 
+    def _window_now(self):
+        # ROS clock: sim time when launched with use_sim_time, wall time otherwise.
+        return self.get_clock().now().nanoseconds / 1e9
+
     def _publish_state(self):
+        now = time.monotonic()
+        self.ledger.window_now = self._window_now()
+        before = {robot: (plan['phase'], plan['plan_id'])
+                  for robot, plan in self.ledger.plans.items()}
+        self.ledger.update_goal_plans(now)
+        for robot, plan in self.ledger.plans.items():
+            if before.get(robot) != (plan['phase'], plan['plan_id']):
+                nodes = ' -> '.join(f"J{step['node']}" for step in plan['route'])
+                self.get_logger().info(
+                    f"goal plan {robot}: {plan['phase']} ({plan['reason']}) "
+                    f"turn_back={plan.get('turn_back', False)} route: {nodes or '-'}")
         self._publish(self.state_pub, {
             **self.ledger.snapshot(time.monotonic()),
             'map_frame': {'east': '+x', 'north': '+y', 'distance_unit': 'm'},

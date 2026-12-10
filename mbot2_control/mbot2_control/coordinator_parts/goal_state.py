@@ -3,6 +3,11 @@
 import heapq
 import math
 from .config import (
+    leg_length,
+    ARM_FAIL_LIMIT,
+    ARM_FAIL_TOTAL,
+    GOAL_MATCH_M,
+    LINE_HINT_MAX_M,
     PEER_TIMEOUT_SECONDS,
     direction_key,
 )
@@ -11,7 +16,7 @@ from .config import (
 class GoalStateMixin:
     def goal_routes(self, now):
         """Tell each robot whether to turn back now that the goal is known."""
-        goal = next((n for n in self.junctions.values() if n['kind'] == 'GOAL'), None)
+        goal_ids = [n['id'] for n in self._goal_nodes()]
         orders = []
         for robot, pose in self.robots.items():
             if (self.goal is None or robot == self.goal['robot']
@@ -19,7 +24,7 @@ class GoalStateMixin:
                 continue
             turn_back = False
             trail = self.trails.get(robot)
-            if goal is not None and not pose['returning'] and trail is not None:
+            if goal_ids and not pose['returning'] and trail is not None:
                 behind = self.junctions.get(trail[0])
                 branch = behind['branches'].get(trail[1], {}) if behind else {}
                 link = branch.get('leads_to')
@@ -34,8 +39,8 @@ class GoalStateMixin:
                     if node is None:
                         return math.inf
                     distances = self._graph_distances([node['id']], robot, now)
-                    return (math.hypot(pose['x'] - node['x'], pose['y'] - node['y'])
-                            + distances.get(goal['id'], math.inf))
+                    return (leg_length(pose['x'], node['x'], pose['y'], node['y'])
+                            + min((distances.get(g, math.inf) for g in goal_ids)))
                 # Unknown corridor ahead: go back whenever the way behind is known.
                 turn_back = via(behind) < via(ahead)
             orders.append({'type': 'GOAL_ROUTE', 'robot': robot, 'turn_back': turn_back})
@@ -54,8 +59,11 @@ class GoalStateMixin:
             if branch['status'] != 'BLOCKED':
                 branch['status'] = 'OPEN'  # visited_by stays: it is being explored
         peer = report.get('peer')
-        self.avoid.setdefault(robot, {})[(node['id'], key)] = {
-            'peer': peer, 'peer_trail': self.trails.get(peer), 'until': now + 60.0}
+        if peer is not None:
+            # No teammate named (e.g. turning round for the goal): nothing to
+            # make way for, so the corridor stays usable for routing.
+            self.avoid.setdefault(robot, {})[(node['id'], key)] = {
+                'peer': peer, 'peer_trail': self.trails.get(peer), 'until': now + 60.0}
         self.frontier_claims.pop(robot, None)
 
     def _avoided(self, robot, node_id, key, now):
@@ -86,8 +94,11 @@ class GoalStateMixin:
                 return True
         return False
 
-    def _graph_distances(self, sources, robot, now, skip_node=None, *, skip_start=False):
+    def _graph_distances(self, sources, robot, now, skip_node=None, *, skip_start=False,
+                         parents=None):
         """Map distance from every node to the nearest of sources."""
+        # A ``parents`` dict is filled with node -> (previous node, branch key)
+        # so the shortest route can be read back.
         best = {source: 0.0 for source in sources}
         queue = [(0.0, source) for source in sources]
         heapq.heapify(queue)
@@ -107,9 +118,11 @@ class GoalStateMixin:
                     continue
                 if branch.get('hidden_by') not in (None, robot):
                     continue
-                step = cost + math.hypot(other['x'] - node['x'], other['y'] - node['y'])
+                step = cost + leg_length(other['x'], node['x'], other['y'], node['y'])
                 if step < best.get(other['id'], math.inf):
                     best[other['id']] = step
+                    if parents is not None:
+                        parents[other['id']] = (node_id, key)
                     heapq.heappush(queue, (step, other['id']))
         return best
 
@@ -158,18 +171,78 @@ class GoalStateMixin:
         if branch is not None:
             failed = branch.setdefault('failed_by', {})
             failed[report['robot']] = failed.get(report['robot'], 0) + 1
+            if ((len(failed) >= ARM_FAIL_LIMIT or sum(failed.values()) >= ARM_FAIL_TOTAL)
+                    and branch.get('leads_to') is None
+                    and not branch.get('arrived_by')):
+                # Nobody gets onto it: a false arm. Stop sending robots there.
+                branch['status'] = 'BLOCKED'
+                branch['owner'] = None
+                branch['phantom'] = True
 
     def set_goal(self, report):
-        if self.goal is None:
-            self.goal = {'robot': report['robot'],
-                         'x': float(report['x']), 'y': float(report['y'])}
-        node = self._junction(self.goal['x'], self.goal['y'], 'GOAL')
+        """Record a goal area; ``goal`` is set once all goal_count are found."""
+        robot = report['robot']
+        x, y = float(report['x']), float(report['y'])
+        found = next((g for g in self.goals
+                      if math.hypot(g['x'] - x, g['y'] - y) <= GOAL_MATCH_M), None)
+        if found is None:
+            found = {'robot': robot, 'x': x, 'y': y}
+            self.goals.append(found)
+        node = self._junction(found['x'], found['y'], 'GOAL')
         if report.get('approach_heading') is not None:
-            self._link(report['robot'], node, report['approach_heading'])
+            approach = float(report['approach_heading'])
+            self._link(robot, node, approach)
+            # Like a dead end: a robot that leaves to find the other goals
+            # comes back out the way it went in.
+            self.trails[robot] = (node['id'], direction_key(approach + math.pi))
+        if self.goal is None and len(self.goals) >= self.goal_count:
+            # The last one found: its finder parks there; everyone else gets
+            # a route to the goal nearest to them.
+            self.goal = dict(found, robot=robot)
+
+    def nearest_line(self, x, y):
+        """Nearest point on a mapped line to (x, y): (distance, px, py, heading)."""
+        # Mapped lines are the links between two known nodes (corners are
+        # nodes, so each link is straight). heading runs along the line;
+        # the robot picks whichever way suits it.
+        best = None
+        for node in self.junctions.values():
+            for branch in node['branches'].values():
+                other = self.junctions.get((branch.get('leads_to') or {}).get('node'))
+                if other is None or other['id'] <= node['id']:
+                    continue  # each link once
+                ax, ay = node['x'], node['y']
+                dx, dy = other['x'] - ax, other['y'] - ay
+                length_sq = dx * dx + dy * dy
+                if length_sq < 1e-6:
+                    continue
+                t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / length_sq))
+                px, py = ax + t * dx, ay + t * dy
+                candidate = (math.hypot(x - px, y - py), px, py, math.atan2(dy, dx))
+                if best is None or candidate[0] < best[0]:
+                    best = candidate
+        return best
+
+    def line_hints(self, now):
+        """Nearest mapped line for every live robot that has lost its line."""
+        hints = {}
+        for robot, pose in self.robots.items():
+            if pose['state'] != 'LINE_LOST' or not self._live(robot, now):
+                continue
+            nearest = self.nearest_line(pose['x'], pose['y'])
+            if nearest is not None and nearest[0] <= LINE_HINT_MAX_M:
+                hints[robot] = {'x': nearest[1], 'y': nearest[2], 'heading': nearest[3],
+                                'distance': nearest[0]}
+        return hints
+
+    def _goal_nodes(self):
+        return [n for n in self.junctions.values() if n['kind'] == 'GOAL']
 
     def routing_revision(self):
         """Version graph changes that can invalidate a prefetched route."""
-        signature = (self.goal is not None, tuple(
+        # A robot waiting at a junction asks again when its goal phase flips.
+        phases = tuple(sorted((robot, plan['phase']) for robot, plan in self.plans.items()))
+        signature = (self.goal is not None, phases, tuple(
             (node['id'], node['kind'], tuple(
                 (key, branch.get('leads_to'), branch['status'] == 'BLOCKED',
                  branch.get('hidden_by'), bool(branch.get('observed_exit')),
@@ -183,7 +256,9 @@ class GoalStateMixin:
 
     def snapshot(self, now):
         return {
-            'goal': self.goal,
+            'goal': self.goal,  # None until every goal is found
+            'goals': list(self.goals),
+            'goal_count': self.goal_count,
             'routing_revision': self.routing_revision(),
             'robots': {
                 name: {'x': p['x'], 'y': p['y'],
@@ -194,6 +269,8 @@ class GoalStateMixin:
                        'yield_junction': p['yield_junction'],
                        'yield_escape_heading': p['yield_escape_heading'],
                        'blocked_behind': p.get('blocked_behind', False),
+                       'dead_end_behind': p.get('dead_end_behind', False),
+                       'backing_out': p.get('backing_out', False),
                        'route_waiting': p.get('route_waiting', False),
                        'waiting_for': p.get('waiting_for'),
                        'junction_reached': name in self.junction_reached}
@@ -201,5 +278,11 @@ class GoalStateMixin:
                 if now - p['seen_at'] < PEER_TIMEOUT_SECONDS
             },
             'junctions': list(self.junctions.values()),
-            'assignments': dict(self.assignments),
+            'assignments': self.quest_snapshot(now),
+            'line_hints': self.line_hints(now),
+            # Idle robots waiting near unfinished junctions (shown only).
+            'standby': {robot: {'junction_id': target, 'wait_at': spot}
+                        for robot, (target, spot)
+                        in self.__dict__.get('standby_claims', {}).items()},
+            'goal_plans': self.goal_plan_snapshot(now),
         }
