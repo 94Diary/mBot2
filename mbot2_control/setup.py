@@ -26,6 +26,7 @@ setup(
         'console_scripts': [
             'maze_solver = mbot2_control.maze_solver:main',
             'team_coordinator = mbot2_control.team_coordinator:main',
+            'team_map_view = mbot2_control.team_map_view:main',
         ],
     },
 )

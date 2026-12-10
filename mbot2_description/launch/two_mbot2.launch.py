@@ -1,16 +1,16 @@
-"""Launch two or three coordinated mBot2 robots in the branch maze."""
+"""Launch 1 to 5 coordinated mBot2 robots in a maze world."""
 
 import os
 import sys
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, GroupAction,
+from launch.actions import (DeclareLaunchArgument,
                             IncludeLaunchDescription, OpaqueFunction,
                             SetEnvironmentVariable, TimerAction)
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import Command, LaunchConfiguration, PythonExpression
+from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -33,7 +33,7 @@ def robot_description(xacro_file, robot_name):
 
 
 def robot_actions(xacro_file, robot_name, x_position, y_position, yaw,
-                  start_controllers, delay_seconds, world_name):
+                  start_controllers, delay_seconds, world_name, goal_count=1):
     """คืน launch actions สำหรับ model, TF publisher, spawn และ controller."""
     description = robot_description(xacro_file, robot_name)
 
@@ -93,6 +93,7 @@ def robot_actions(xacro_file, robot_name, x_position, y_position, yaw,
                     'spawn_yaw': float(yaw),
                     'junction_color': 'black',  # junctions are plain lines; found by scanning
                     'goal_color': 'red',
+                    'goal_count': int(goal_count),
                 }],
             )],
         ),
@@ -124,8 +125,8 @@ def bridge_arguments(robot_names, include_clock=False, world_name='mbot2_seed7_m
     return arguments
 
 
-def world_actions(context, start_controllers, headless, three_robots):
-    """สร้างส่วนที่ขึ้นกับสนาม หลังรู้ค่า world:= ตอนรันแล้ว."""
+def world_actions(context, start_controllers, headless):
+    """สร้างส่วนที่ขึ้นกับสนาม หลังรู้ค่า world:= และ robot_count:= ตอนรันแล้ว."""
     pkg_share = get_package_share_directory('mbot2_description')
     xacro_file = os.path.join(pkg_share, 'urdf', 'mbot2.urdf.xacro')
     world = world_profiles.resolve(
@@ -133,6 +134,10 @@ def world_actions(context, start_controllers, headless, three_robots):
         LaunchConfiguration('world').perform(context),
     )
     world_file = world['file']
+    spawns = world_profiles.spawns_for(
+        world, LaunchConfiguration('robot_count').perform(context))
+    goal_count = world_profiles.goal_count_for(
+        world, LaunchConfiguration('goal_count').perform(context))
 
     def gazebo(args, condition):
         return IncludeLaunchDescription(
@@ -147,52 +152,58 @@ def world_actions(context, start_controllers, headless, three_robots):
         gazebo('-s -r', IfCondition(headless)),
         Node(package='mbot2_control', executable='team_coordinator',
              name='maze_team_coordinator', output='screen',
-             parameters=[{'junction_match_radius': world['junction_match_radius']}],
+             # use_sim_time: the post-goal shortcut window counts sim seconds.
+             parameters=[{'junction_match_radius': world['junction_match_radius'],
+                          'goal_count': goal_count,
+                          'use_sim_time': True}],
              condition=IfCondition(start_controllers)),
     ]
-    for index, robot in enumerate(world['spawns']):
-        devices = robot_actions(xacro_file, *robot, start_controllers,
-                                delay_seconds=index * 8.0, world_name=world['gz_name'])
-        if index == 2:
-            actions.append(GroupAction(devices, condition=three_robots))
-        else:
-            actions.extend(devices)
+    for index, robot in enumerate(spawns):
+        # หุ่นตัวหน้าต้องเริ่มก่อน (กฎปล่อยออกจากจุดเริ่มทีละตัว)
+        actions.extend(robot_actions(xacro_file, *robot, start_controllers,
+                                     delay_seconds=index * 8.0,
+                                     world_name=world['gz_name'],
+                                     goal_count=goal_count))
 
     actions.append(Node(
         package='ros_gz_bridge', executable='parameter_bridge',
         name='two_mbot2_bridge', output='screen',
-        arguments=bridge_arguments(['mbot1', 'mbot2'], include_clock=True,
+        arguments=bridge_arguments([robot[0] for robot in spawns], include_clock=True,
                                    world_name=world['gz_name']),
     ))
-    actions.append(GroupAction([
-        Node(package='ros_gz_bridge', executable='parameter_bridge',
-             name='third_mbot2_bridge', output='screen',
-             arguments=bridge_arguments(['mbot3']))], condition=three_robots))
     return actions
 
 
 def generate_launch_description():
     """Create Gazebo, bridges, the coordinator and two/three robots."""
     start_controllers = LaunchConfiguration('start_controllers')
-    robot_count = LaunchConfiguration('robot_count')
     headless = LaunchConfiguration('headless')
-    three_robots = IfCondition(PythonExpression(["'", robot_count, "' == '3'"]))
     pkg_share = get_package_share_directory('mbot2_description')
 
     return LaunchDescription([
         DeclareLaunchArgument(
             'start_controllers', default_value='true',
             description='Start the coordinator and maze solvers automatically.'),
-        DeclareLaunchArgument('robot_count', default_value='3', description='2 or 3 robots.'),
+        DeclareLaunchArgument(
+            'robot_count', default_value='',
+            description=f'Number of robots, 1 to {world_profiles.MAX_ROBOTS} '
+                        '(empty = the number recommended for the world: '
+                        'mbot2_seed7_maze 3, Map1_Walled 4, MapSwarm1 5, MapReal1 2).'),
         DeclareLaunchArgument(
             'headless', default_value='false',
             description='Run Gazebo server without the 3-D window.'),
         DeclareLaunchArgument(
             'world', default_value=world_profiles.DEFAULT_WORLD,
             description='World file name in mbot2_description/worlds without .sdf '
-                        '(mbot2_seed7_maze, Map1, Map1_Walled, Map2).'),
+                        '(mbot2_seed7_maze = easy, Map1_Walled = medium, MapSwarm1 = hard, '
+                        'MapReal1 = small map for the real robots).'),
+        DeclareLaunchArgument(
+            'goal_count', default_value='',
+            description='Number of goals in the world (empty = from the world profile; '
+                        'MapSwarm1 has 2). The team finds them all, then each robot goes '
+                        'to its nearest goal.'),
         SetEnvironmentVariable('RCUTILS_CONSOLE_OUTPUT_FORMAT', '{severity} {name}: {message}'),
         SetEnvironmentVariable('SDF_PATH', os.path.join(pkg_share, 'worlds')),
         OpaqueFunction(function=world_actions,
-                       args=[start_controllers, headless, three_robots]),
+                       args=[start_controllers, headless]),
     ])

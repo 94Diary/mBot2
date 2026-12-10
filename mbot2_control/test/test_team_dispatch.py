@@ -26,6 +26,7 @@ class TeamDispatchTest(unittest.TestCase):
 
     def arm(self, node, key):
         branch = self.ledger._branch(node, key, HEADING[key])
+        branch['observed_exit'] = True  # a scan saw it (only those are quests)
         return branch
 
     def join(self, a, ka, b, kb):
@@ -77,6 +78,23 @@ class TeamDispatchTest(unittest.TestCase):
         branch['owner'] = None
         self.ledger.assignments['mbot2'] = {'junction_id': self.a['id'], 'direction': EAST}
         self.place('mbot1', 0.9, 0.0, (self.j, EAST))   # idle, right next to A
+        self.ledger.assignment_since = {}  # given long ago: no hold left
+        self.ledger._update_assignments(10.0)
+        self.assertEqual((self.a['id'], EAST), self.task_of('mbot1'))
+        self.assertEqual((self.b['id'], NORTH), self.task_of('mbot2'))
+
+    def test_free_robot_nearer_takes_over_a_quest_just_given(self):
+        # The quest lock only stops swaps between two robots with quests: a
+        # robot that frees up clearly nearer takes over at once, and the one
+        # on its way gets the other quest (user's rule, 2026-12-09).
+        branch = self.a['branches'][EAST]
+        self.place('mbot2', 0.0, 0.8, (self.j, NORTH))
+        branch['owner'] = 'mbot1'
+        self.ledger._update_assignments(10.0)
+        branch['owner'] = None
+        self.ledger.assignments['mbot2'] = {'junction_id': self.a['id'], 'direction': EAST}
+        self.ledger.assignment_since = {'mbot2': 10.0}  # given just now
+        self.place('mbot1', 0.9, 0.0, (self.j, EAST))
         self.ledger._update_assignments(10.0)
         self.assertEqual((self.a['id'], EAST), self.task_of('mbot1'))
         self.assertEqual((self.b['id'], NORTH), self.task_of('mbot2'))
@@ -98,6 +116,7 @@ class TeamDispatchTest(unittest.TestCase):
         self.assertEqual('TOWARD_ASSIGNED', result['reason'])
 
     def test_assigned_branch_given_at_task_junction(self):
+        self.arm(self.b, EAST)['status'] = 'BLOCKED'  # a junction, not a corner
         self.place('mbot2', 0.0, 0.8, (self.j, NORTH))
         self.ledger.assignments['mbot2'] = {'junction_id': self.b['id'], 'direction': NORTH}
         result = self.ask('mbot2', self.b, math.pi / 2, [NORTH])
