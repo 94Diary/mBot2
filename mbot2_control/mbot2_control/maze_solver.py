@@ -9,6 +9,9 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.clock import Clock, ClockType
+from rclpy.exceptions import ParameterUninitializedException
+from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 from tf2_msgs.msg import TFMessage
@@ -127,13 +130,14 @@ from .solver_parts.config import (  # noqa: F401 - public constants for callers
 from .solver_parts.team_motion import TeamMotionMixin
 from .solver_parts.line_navigation import LineNavigationMixin
 from .solver_parts.junction_mapping import JunctionMappingMixin
+from .solver_parts.run_reset import RunResetMixin
 
 
 from .solver_parts.control_loop import ControlLoopMixin
 
 
 class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
-                 ControlLoopMixin, Node):
+                 ControlLoopMixin, RunResetMixin, Node):
 
     def __init__(self, **kwargs):
         super().__init__('maze_solver', **kwargs)
@@ -147,6 +151,13 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.declare_parameter('spawn_yaw', 0.0)
         self.declare_parameter('junction_color', 'yellow')
         self.declare_parameter('goal_color', 'green')
+        # Set by the sim launch: True only for the first robot in the spawn
+        # row. Unset (real robots): the leader is judged from the team map.
+        self.declare_parameter('start_leader', Parameter.Type.BOOL)
+        try:
+            self.start_leader = bool(self.get_parameter('start_leader').value)
+        except ParameterUninitializedException:
+            self.start_leader = None
         # Goals in the world. Until this many are known the robot does not
         # park at one: it reports it, turns round and helps find the rest.
         self.declare_parameter('goal_count', 1)
@@ -166,8 +177,62 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
             float(self.get_parameter('spawn_y').value),
             float(self.get_parameter('spawn_yaw').value),
         )
-        self.odom_origin = None
         self.robot_id = self.get_namespace().strip('/') or 'robot'
+        # Not per-run: what the team reset protocol (/maze_team/reset) tracks.
+        self._init_reset_state()
+        if self.team_enabled:
+            qos = QoSProfile(depth=10,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+            self.team_pub = self.create_publisher(String, '/maze_team/report', 50)
+            self.create_subscription(
+                String, '/maze_team/decision', self._on_team_decision, qos)
+            self.create_subscription(
+                String, '/maze_team/state', self._on_team_state, qos)
+        self.junction_choice = self.get_parameter('junction_choice').value
+        if self.junction_choice not in ('straight_first', 'side_first'):
+            self.get_logger().warning(
+                f'junction_choice={self.junction_choice!r} ไม่รู้จัก; '
+                'ใช้ side_first')
+            self.junction_choice = 'side_first'
+        reset_qos = QoSProfile(depth=10, durability=DurabilityPolicy.VOLATILE,
+                               reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(
+            String, '/maze_team/reset', self._on_team_reset, reset_qos)
+        self.cmd_pub = self.create_publisher(Twist, 'cmd_vel', 10)
+        self.trail_pub = self.create_publisher(String, 'trail', 10)
+        self.create_subscription(Odometry, 'odom', self._on_odom, 10)
+        if self.use_ground_truth:
+            world_name = str(self.get_parameter('world_name').value)
+            self.create_subscription(
+                TFMessage, f'/world/{world_name}/dynamic_pose/info',
+                self._on_ground_truth, 10)
+        self.timer = self.create_timer(0.1, self.tick)
+        # Wall-clock heartbeat: tick runs on sim time, which stalls while
+        # Gazebo loads the next robot; the coordinator drops a robot whose
+        # POSE is older than 4 s wall time and teammates then see an empty box.
+        self.pose_heartbeat = self.create_timer(
+            0.25, self._pose_heartbeat, clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+        self.sensors = QuadRGBArray(self)
+        self.black_mode = self.sensors.junction_color == 'black'
+        if self.black_mode:
+            self.sensors.on_outer_hit = self._on_outer_hit
+        self.ultrasonic = UltrasonicSensor(self)
+        # Nothing here reads the wheel angles yet (pose comes from odom or
+        # ground truth), and Fortress publishes joint_states every physics
+        # step: ~650 msg/s per robot, which kept each solver at ~65% CPU.
+        self.encoder = (WheelEncoder(self)
+                        if self.get_parameter('use_wheel_encoder').value else None)
+
+        self._init_run_state()
+        self.get_logger().debug(
+            f'เริ่มทดลองตามเส้น ย้อนทางตัน และสร้างร่องรอยดิจิทัล; '
+            f'junction_choice={self.junction_choice}')
+
+    def _init_run_state(self):
+        """Set every per-run field to its start-of-run value (also on reset)."""
+        self.odom_origin = None
         self.run_id = uuid.uuid4().hex[:8]
         self.request_sequence = 0
         self.pending_team_request = None
@@ -228,42 +293,6 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.yield_resume_target = None
         self.yield_peer_was_yielding = False
         self.yield_rear_blocked = False
-        if self.team_enabled:
-            qos = QoSProfile(depth=10,
-                             durability=DurabilityPolicy.TRANSIENT_LOCAL,
-                             reliability=ReliabilityPolicy.RELIABLE)
-            self.team_pub = self.create_publisher(String, '/maze_team/report', 50)
-            self.create_subscription(
-                String, '/maze_team/decision', self._on_team_decision, qos)
-            self.create_subscription(
-                String, '/maze_team/state', self._on_team_state, qos)
-        self.junction_choice = self.get_parameter('junction_choice').value
-        if self.junction_choice not in ('straight_first', 'side_first'):
-            self.get_logger().warning(
-                f'junction_choice={self.junction_choice!r} ไม่รู้จัก; '
-                'ใช้ side_first')
-            self.junction_choice = 'side_first'
-        self.cmd_pub = self.create_publisher(Twist, 'cmd_vel', 10)
-        self.trail_pub = self.create_publisher(String, 'trail', 10)
-        self.create_subscription(Odometry, 'odom', self._on_odom, 10)
-        if self.use_ground_truth:
-            world_name = str(self.get_parameter('world_name').value)
-            self.create_subscription(
-                TFMessage, f'/world/{world_name}/dynamic_pose/info',
-                self._on_ground_truth, 10)
-        self.timer = self.create_timer(0.1, self.tick)
-
-        self.sensors = QuadRGBArray(self)
-        self.black_mode = self.sensors.junction_color == 'black'
-        if self.black_mode:
-            self.sensors.on_outer_hit = self._on_outer_hit
-        self.ultrasonic = UltrasonicSensor(self)
-        # Nothing here reads the wheel angles yet (pose comes from odom or
-        # ground truth), and Fortress publishes joint_states every physics
-        # step: ~650 msg/s per robot, which kept each solver at ~65% CPU.
-        self.encoder = (WheelEncoder(self)
-                        if self.get_parameter('use_wheel_encoder').value else None)
-
         self.state = SEARCH
         self.state_start_time = time.monotonic()
         self.search_start_pose = None
@@ -363,12 +392,11 @@ class MazeSolver(TeamMotionMixin, LineNavigationMixin, JunctionMappingMixin,
         self.trail_start_distance = 0.0
         self.last_trail_update = 0.0
         self.waiting_logged = False
-        self.get_logger().debug(
-            f'เริ่มทดลองตามเส้น ย้อนทางตัน และสร้างร่องรอยดิจิทัล; '
-            f'junction_choice={self.junction_choice}')
 
     def tick(self):
         """Run one control step with the current public timing settings."""
+        if self._reset_rest_tick():
+            return
         self.run_control_tick(REVERSE_SECONDS, JUNCTION_PAUSE_SECONDS)
 
 

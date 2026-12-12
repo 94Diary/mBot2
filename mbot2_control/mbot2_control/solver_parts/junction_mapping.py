@@ -67,6 +67,8 @@ class JunctionMappingMixin:
 
     def _on_outer_hit(self):
         """Image callback: latch where an outer sensor first touched black."""
+        if self.resting:
+            return
         sides = {side for side, index in (('left', 0), ('right', 3))
                  if self.sensors.black[index]}
         if self.state == CENTERING and self.scan_pending:

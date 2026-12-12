@@ -18,6 +18,9 @@ from launch_ros.parameter_descriptions import ParameterValue
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import world_profiles  # noqa: E402  (อยู่โฟลเดอร์เดียวกับ launch นี้)
 
+# หุ่นตัวถัดไปออกช้ากว่าตัวก่อน 8 วินาที (ใช้ทั้งตอนเปิดซิมและตอนรีเซ็ต)
+RELEASE_INTERVAL_S = 8.0
+
 
 def robot_description(xacro_file, robot_name):
     """สร้าง URDF ของหุ่นหนึ่งตัว โดยใส่ topic prefix ของตัวเอง."""
@@ -33,9 +36,12 @@ def robot_description(xacro_file, robot_name):
 
 
 def robot_actions(xacro_file, robot_name, x_position, y_position, yaw,
-                  start_controllers, delay_seconds, world_name, goal_count=1):
+                  start_controllers, delay_seconds, world_name, goal_count=1,
+                  start_leader=None):
     """คืน launch actions สำหรับ model, TF publisher, spawn และ controller."""
     description = robot_description(xacro_file, robot_name)
+    # True only for the first robot in the row; unset = judged from the team map.
+    leader_param = {} if start_leader is None else {'start_leader': bool(start_leader)}
 
     return [
         Node(
@@ -94,6 +100,7 @@ def robot_actions(xacro_file, robot_name, x_position, y_position, yaw,
                     'junction_color': 'black',  # junctions are plain lines; found by scanning
                     'goal_color': 'red',
                     'goal_count': int(goal_count),
+                    **leader_param,
                 }],
             )],
         ),
@@ -105,6 +112,7 @@ def bridge_arguments(robot_names, include_clock=False, world_name='mbot2_seed7_m
     arguments = ([
         '/clock@rosgraph_msgs/msg/Clock[ignition.msgs.Clock',
         f'/world/{world_name}/dynamic_pose/info@tf2_msgs/msg/TFMessage[ignition.msgs.Pose_V',
+        f'/world/{world_name}/set_pose@ros_gz_interfaces/srv/SetEntityPose',
     ] if include_clock else [])
 
     for robot_name in robot_names:
@@ -158,12 +166,28 @@ def world_actions(context, start_controllers, headless):
                           'use_sim_time': True}],
              condition=IfCondition(start_controllers)),
     ]
+    # Reset service for the sim: spawn table comes from the same `spawns`.
+    actions.append(Node(
+        package='mbot2_control', executable='sim_reset', name='sim_reset',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'world_name': world['gz_name'],
+            'robot_names': [robot[0] for robot in spawns],
+            'spawn_x': [float(robot[1]) for robot in spawns],
+            'spawn_y': [float(robot[2]) for robot in spawns],
+            'spawn_yaw': [float(robot[3]) for robot in spawns],
+            'spawn_z': 0.06,
+            'release_interval_s': RELEASE_INTERVAL_S,
+        }],
+        condition=IfCondition(start_controllers)))
     for index, robot in enumerate(spawns):
         # หุ่นตัวหน้าต้องเริ่มก่อน (กฎปล่อยออกจากจุดเริ่มทีละตัว)
         actions.extend(robot_actions(xacro_file, *robot, start_controllers,
-                                     delay_seconds=index * 8.0,
+                                     delay_seconds=index * RELEASE_INTERVAL_S,
                                      world_name=world['gz_name'],
-                                     goal_count=goal_count))
+                                     goal_count=goal_count,
+                                     start_leader=(index == 0)))
 
     actions.append(Node(
         package='ros_gz_bridge', executable='parameter_bridge',
