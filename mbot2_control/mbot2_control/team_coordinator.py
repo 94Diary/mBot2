@@ -91,21 +91,45 @@ class TeamCoordinator(Node):
         self.declare_parameter('junction_match_radius', MATCH_RADIUS_M)
         self.declare_parameter('shortcut_explore_seconds', SHORTCUT_SECONDS)
         self.declare_parameter('goal_count', 1)
-        self.ledger = TeamLedger(
-            float(self.get_parameter('junction_match_radius').value),
-            float(self.get_parameter('shortcut_explore_seconds').value),
-            int(self.get_parameter('goal_count').value))
+        self.ledger = self._new_ledger()
+        self.handled_resets = set()
         qos = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                          reliability=ReliabilityPolicy.RELIABLE)
         self.decision_pub = self.create_publisher(String, '/maze_team/decision', qos)
         self.state_pub = self.create_publisher(String, '/maze_team/state', qos)
         self.create_subscription(String, '/maze_team/report', self._on_report, 50)
+        reset_qos = QoSProfile(depth=10, durability=DurabilityPolicy.VOLATILE,
+                               reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(String, '/maze_team/reset', self._on_reset, reset_qos)
         # Wall clock even with use_sim_time: robots judge the team map fresh
         # by wall time (TEAM_MAP_FRESH_SECONDS = 1.0), and at 0.36x real time
         # a sim-time 0.5 s timer would publish only every ~1.4 s.
         self.create_timer(0.5, self._publish_state,
                           clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.get_logger().info('Team coordinator ready: branch reservations and shared goal')
+
+    def _new_ledger(self):
+        return TeamLedger(
+            float(self.get_parameter('junction_match_radius').value),
+            float(self.get_parameter('shortcut_explore_seconds').value),
+            int(self.get_parameter('goal_count').value))
+
+    def _on_reset(self, msg):
+        """Sim reset: `stop` starts a new run (empty ledger, new run_id)."""
+        try:
+            data = json.loads(msg.data)
+            phase = data['phase']
+            key = (str(data['reset_id']), phase)
+        except (ValueError, TypeError, KeyError):
+            return
+        if phase != 'stop' or key in self.handled_resets:
+            return  # `go` needs nothing here; a repeated stop is not redone
+        self.handled_resets.add(key)
+        self.ledger = self._new_ledger()
+        self.run_id = uuid.uuid4().hex
+        self.run_started_at = datetime.now(timezone.utc).isoformat()
+        self._publish_state()
+        self.get_logger().info(f'รีเซ็ต {key[0]}: เริ่มรอบใหม่ run_id={self.run_id}')
 
     def _publish_orders(self, orders):
         for order in orders:
