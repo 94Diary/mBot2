@@ -23,12 +23,12 @@ def test_gazebo_name_comes_from_sdf():
 
 
 def test_three_test_worlds_easy_medium_hard():
-    assert set(world_profiles.PROFILES) == {'mbot2_seed7_maze', 'Map1_Walled', 'MapSwarm1', 'MapReal1'}
+    assert set(world_profiles.PROFILES) == {'mbot2_seed7_maze', 'Map1_Walled', 'MapSwarm1', 'MapReal1', 'MapEasyTwoGoals'}
     assert world_profiles.DEFAULT_WORLD in world_profiles.PROFILES
 
 
 def test_recommended_robot_count_when_none_given():
-    wanted = {'mbot2_seed7_maze': 3, 'Map1_Walled': 4, 'MapSwarm1': 5, 'MapReal1': 2}
+    wanted = {'mbot2_seed7_maze': 3, 'Map1_Walled': 4, 'MapSwarm1': 5, 'MapReal1': 2, 'MapEasyTwoGoals': 3}
     for name, count in wanted.items():
         world = world_profiles.resolve(WORLDS, name)
         assert len(world_profiles.spawns_for(world, '')) == count, name
@@ -172,3 +172,21 @@ def test_bad_goal_count_rejected(bad):
     world = world_profiles.resolve(WORLDS, 'Map1_Walled')
     with pytest.raises(ValueError):
         world_profiles.goal_count_for(world, bad)
+
+
+def test_easy_two_goals_profile_and_simple_connected_layout():
+    world = world_profiles.resolve(WORLDS, 'MapEasyTwoGoals')
+    assert world['goal_count'] == 2
+    assert len(world_profiles.spawns_for(world, '')) == 3
+    sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))
+    from generate_easy_two_goals import build_maze
+    import maze_gen
+    maze = build_maze()
+    assert maze_gen.shortest_path_len(maze, maze.start, maze.goal) == 15
+    assert maze_gen.shortest_path_len(maze, maze.start, maze.goal2) == 15
+    assert len(maze.edges) == 39
+    vertices = set().union(*maze.edges)
+    assert len(maze.edges) - len(vertices) + 1 == 1
+    assert len(maze_gen.dead_ends(maze)) == 2
+    assert sum(maze_gen.degree(maze, (c, r)) >= 3
+               for c in range(maze.size) for r in range(maze.size)) == 5
