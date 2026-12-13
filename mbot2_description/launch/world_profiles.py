@@ -64,6 +64,10 @@ PROFILES = {
     'MapSwarm1': {'spawns': _SWARM1_SPAWNS, 'junction_match_radius': 0.2, 'goal_count': 2,
                   'robots': 5},
     'MapReal1': {'spawns': _REAL1_SPAWNS, 'junction_match_radius': 0.2, 'robots': 2},
+    # Approved training layout; lead-in reaches (-2.4, 0), first junction (-1.2, 0).
+    'MapEasyTwoGoals': {'spawns': tuple(
+        (f'mbot{i}', -2.4 - 0.25 * i, 0.0, 0.0) for i in range(1, 6)),
+        'junction_match_radius': 0.2, 'goal_count': 2, 'robots': 3},
 }
 
 

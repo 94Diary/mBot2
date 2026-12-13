@@ -162,6 +162,8 @@ class TeamMotionMixin:
             decision = json.loads(msg.data)
         except (ValueError, TypeError):
             return
+        if not isinstance(decision, dict) or self._drop_old_run(decision):
+            return
         if decision.get('type') is not None:
             if decision.get('robot') == self.robot_id:
                 self._on_team_order(decision)
@@ -977,6 +979,10 @@ class TeamMotionMixin:
     def _on_team_state(self, msg):
         try:
             data = json.loads(msg.data)
+            if self._drop_old_run(data):
+                return
+            if data.get('run_id') is not None:
+                self.team_run_id = data['run_id']
             self.team_goal = data.get('goal')
             self.team_goals = data.get('goals') or []
             self.goal_plan = (data.get('goal_plans') or {}).get(self.robot_id)
@@ -1036,12 +1042,19 @@ class TeamMotionMixin:
             # Map2 run_p27: mbot4, just out of the box, turned for mbot2,
             # faced the box, lost the line for good and blocked mbot5 in.
             self.dead_end_behind = True
-            ahead = [name for name, p in self.team_peers.items()
-                     if self._in_front(pose, p['x'], p['y'],
-                                       START_LEADER_AHEAD_M, START_LEADER_SIDE_M)]
-            out = [name for name, p in self.team_peers.items()
-                   if p.get('state') != SEARCH]
-            if not ahead and not out:
+            if self.start_leader is None:
+                # Real robots: judged from the team map (teammates seen ahead).
+                ahead = [name for name, p in self.team_peers.items()
+                         if self._in_front(pose, p['x'], p['y'],
+                                           START_LEADER_AHEAD_M, START_LEADER_SIDE_M)]
+                out = [name for name, p in self.team_peers.items()
+                       if p.get('state') != SEARCH]
+                leader = not ahead and not out
+            else:
+                # Sim launch decides: the first robot in the spawn row leads,
+                # however fresh the team map is (a peer can drop out of it).
+                leader = self.start_leader
+            if leader:
                 self.start_role = 'leader'
                 self.start_gate_open = True
                 self.get_logger().info('เป็นตัวนำ: ออกสำรวจก่อน')

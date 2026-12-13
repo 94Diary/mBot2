@@ -112,44 +112,52 @@ class ControlLoopMixin:
         self.wall_backoff_until = now + WALL_BACKOFF_SECONDS
         return True
 
+    def _send_team_pose(self, now):
+        """Report this robot's POSE to the team at most every 0.5 s (wall)."""
+        if now - self.last_team_pose_at < 0.5:
+            return
+        world = self._world_pose()
+        self._team_report({'type': 'POSE', 'x': world[0], 'y': world[1],
+                           'heading': world[2], 'state': self.state,
+                           'route_order': self.team_route_order,
+                           'returning': self.returning,
+                           'blocked_behind': self._peer_behind_close(),
+                           'dead_end_behind': self.dead_end_behind,
+                           'backing_out': now < self.back_out_until,
+                           'route_waiting': (self.state == JUNCTION_PAUSE
+                                             and self.no_route_logged),
+                           'waiting_for': (self.clearance_peer['peer']
+                                           if self.clearance_peer is not None
+                                           and self.state in (
+                                               SEARCH, FOLLOW, APPROACH_JUNCTION,
+                                               CENTERING, RETURNING, BRANCH_CAPTURE,
+                                               YIELD_RESUME)
+                                           else None),
+                           'dodging_for': (self.escape['peer']
+                                           if self.escape is not None
+                                           and self.escape.get('local')
+                                           else None),
+                           'yield_to': (self.yield_peer_name
+                                        if self.state == YIELDING else None),
+                           'yield_junction': (
+                               {'x': self.yield_junction_world[0],
+                                'y': self.yield_junction_world[1]}
+                               if self.yield_junction_world is not None
+                               else None),
+                           'yield_escape_heading': self.yield_escape_heading})
+        self.last_team_pose_at = now
+
+    def _pose_heartbeat(self):
+        """Keep POSE flowing on the wall clock while the sim clock stalls."""
+        if self.team_enabled and self.pose is not None and not self.resting:
+            self._send_team_pose(time.monotonic())
+
     def run_control_tick(self, reverse_seconds, junction_pause_seconds):
         now = time.monotonic()
         cmd = Twist()
 
         if self.team_enabled and self.pose is not None:
-            if now - self.last_team_pose_at >= 0.5:
-                world = self._world_pose()
-                self._team_report({'type': 'POSE', 'x': world[0], 'y': world[1],
-                                   'heading': world[2], 'state': self.state,
-                                   'route_order': self.team_route_order,
-                                   'returning': self.returning,
-                                   'blocked_behind': self._peer_behind_close(),
-                                   'dead_end_behind': self.dead_end_behind,
-                                   'backing_out': now < self.back_out_until,
-                                   'route_waiting': (self.state == JUNCTION_PAUSE
-                                                     and self.no_route_logged),
-                                   'waiting_for': (self.clearance_peer['peer']
-                                                   if self.clearance_peer is not None
-                                                   and self.state in (
-                                                       SEARCH, FOLLOW, APPROACH_JUNCTION,
-                                                       CENTERING, RETURNING, BRANCH_CAPTURE,
-                                                       YIELD_RESUME)
-                                                   else None),
-                                   # Hiding in a side arm for this teammate:
-                                   # it waits for us instead of turning back.
-                                   'dodging_for': (self.escape['peer']
-                                                   if self.escape is not None
-                                                   and self.escape.get('local')
-                                                   else None),
-                                   'yield_to': (self.yield_peer_name
-                                                if self.state == YIELDING else None),
-                                   'yield_junction': (
-                                       {'x': self.yield_junction_world[0],
-                                        'y': self.yield_junction_world[1]}
-                                       if self.yield_junction_world is not None
-                                       else None),
-                                   'yield_escape_heading': self.yield_escape_heading})
-                self.last_team_pose_at = now
+            self._send_team_pose(now)
             if (self.pending_team_request is not None and self.team_choice is None
                     and now - self.last_team_request_at >= 1.0):
                 self._team_report(self.pending_team_request)
