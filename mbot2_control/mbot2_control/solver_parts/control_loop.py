@@ -55,7 +55,6 @@ from .config import (
     STUCK_MOVE_M,
     STUCK_TURN_RAD,
     WALL_BACKOFF_SECONDS,
-    PEER_WAIT_TURN_BACK_SECONDS,
     LOST_PEER_WAIT_SECONDS,
     LOST_CYCLE_LIMIT,
     ROUTE_ARC,
@@ -133,6 +132,10 @@ class ControlLoopMixin:
                                                SEARCH, FOLLOW, APPROACH_JUNCTION,
                                                CENTERING, RETURNING, BRANCH_CAPTURE,
                                                YIELD_RESUME)
+                                           else None),
+                           'dodging_for': (self.escape['peer']
+                                           if self.escape is not None
+                                           and self.escape.get('local')
                                            else None),
                            'yield_to': (self.yield_peer_name
                                         if self.state == YIELDING else None),
@@ -265,7 +268,7 @@ class ControlLoopMixin:
                       and (not self.returning or (
                           peer.get('state') == LINE_LOST
                           and now - self.clearance_peer['since'] > LOST_PEER_WAIT_SECONDS))
-                      and now - self.clearance_peer['since'] > PEER_WAIT_TURN_BACK_SECONDS
+                      and now - self.clearance_peer['since'] > self._turn_back_patience(peer)
                       and not self._peer_behind_close()):
                     # It is not moving on: leave this corridor to it.
                     self.clearance_peer = None
@@ -654,7 +657,8 @@ class ControlLoopMixin:
                             self._peer_moved_on(self.peer_wait, peer_pose, now)
                         elif self._peer_moved_on(self.peer_wait, peer_pose, now):
                             pass  # still moving: not stuck
-                        elif now - self.peer_wait['since'] > PEER_WAIT_TURN_BACK_SECONDS:
+                        elif (now - self.peer_wait['since']
+                              > self._turn_back_patience(peer_pose)):
                             # It is not moving on: leave this corridor to it.
                             self.peer_wait = None
                             self._begin_turn_back(peer_name)

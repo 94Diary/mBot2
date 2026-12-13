@@ -5,6 +5,8 @@ import math
 import time
 from std_msgs.msg import String
 from .config import (
+    LOST_PEER_WAIT_SECONDS,
+    PEER_WAIT_TURN_BACK_SECONDS,
     KNOWN_TURN_LATERAL_M,
     KNOWN_TURN_PEER_CLEAR_M,
     DODGE_MIN_ARM_M,
@@ -555,8 +557,24 @@ class TeamMotionMixin:
                 self.dead_end_behind = False
                 return
 
+    def _turn_back_patience(self, peer):
+        """Seconds to wait on a teammate in front before leaving the corridor to it."""
+        # One hiding in a side arm for us may take a while (seed7 p48: mbot2
+        # lost the line turning into the arm at J24, and mbot1 turned back
+        # after the usual wait, though mbot2 was making room for it). It only
+        # needs longer, not for ever: a robot stuck for good is left as before.
+        if peer.get('dodging_for') == self.robot_id:
+            return LOST_PEER_WAIT_SECONDS
+        return PEER_WAIT_TURN_BACK_SECONDS
+
     def _should_turn_back(self, name, peer):
         """Decide which of two robots meeting head-on turns round (both agree)."""
+        # Already hiding for the other: it is the one making room, whatever
+        # the rules below say now (both sides read the same dodge flag).
+        if self.escape is not None and self.escape.get('local') and self.escape['peer'] == name:
+            return True
+        if peer.get('dodging_for') == self.robot_id:
+            return False
         # A robot coming out of a dead end has nowhere to go but out: turning
         # it round only drives it into the wall again. MapLoop1, 3 robots: one
         # turned for a teammate, hit the wall, turned back, met it again, for

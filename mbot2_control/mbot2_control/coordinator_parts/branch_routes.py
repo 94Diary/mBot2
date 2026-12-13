@@ -303,10 +303,23 @@ class BranchRoutesMixin:
         if token in self.decisions:
             return self.decisions[token]
 
-        node = self._junction(float(report['x']), float(report['y']))
+        approach_heading = report.get('approach_heading')
+        merged = self._merge_twin_arms(report['choices'])
+        # One way on after the twin merge is a corner, not a junction: kept
+        # as a JUNCTION, every later robot stops to ask there (MapSwarm1 p42
+        # J52, a corner scanned as two exits 21 deg apart: six requests).
+        # _junction still turns a known corner into a junction on a third arm.
+        kind = 'JUNCTION'
+        if approach_heading is not None:
+            back_key = direction_key(float(approach_heading) + math.pi)
+            ahead_key = direction_key(float(approach_heading))
+            onward = {direction_key(float(option['heading'])) for option in merged
+                      if not option.get('fallback', option['name'] == 'back')} - {back_key}
+            if len(onward) == 1 and onward != {ahead_key}:
+                kind = 'CORNER'
+        node = self._junction(float(report['x']), float(report['y']), kind)
         node.setdefault('found_by', robot)  # gets first say on the other arms
         inbound_key = None
-        approach_heading = report.get('approach_heading')
         approach_cardinal = None
         if approach_heading is not None:
             approach_heading = float(approach_heading)
@@ -326,7 +339,7 @@ class BranchRoutesMixin:
         candidates = []
         branch_details = []
         choices = [(option, direction_key(float(option['heading'])))
-                   for option in self._merge_twin_arms(report['choices'])]
+                   for option in merged]
         for option, key in choices:
             branch = self._branch(node, key, option['heading'])
             if key != inbound_key and not option.get('fallback', option['name'] == 'back'):

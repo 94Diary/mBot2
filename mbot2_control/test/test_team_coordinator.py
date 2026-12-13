@@ -52,6 +52,14 @@ class TeamLedgerTest(unittest.TestCase):
         self.assertFalse(robots['mbot2']['dead_end_behind'])
         self.assertFalse(robots['mbot2']['backing_out'])
 
+    def test_snapshot_passes_on_who_a_robot_dodges_for(self):
+        # The robot dodged for waits longer instead of turning back (seed7 p48).
+        self.ledger.update_pose({'robot': 'mbot1', 'x': -2, 'y': 0,
+                                 'dodging_for': 'mbot2'}, 11.0)
+        robots = self.ledger.snapshot(11.0)['robots']
+        self.assertEqual('mbot2', robots['mbot1']['dodging_for'])
+        self.assertIsNone(robots['mbot2']['dodging_for'])
+
     def test_duplicate_request_is_idempotent(self):
         first = self.ledger.request_branch(request('mbot1', 'a'), 10.0)
         repeat = self.ledger.request_branch(request('mbot1', 'a'), 11.0)
