@@ -273,6 +273,7 @@ class GoalStateMixin:
                        'backing_out': p.get('backing_out', False),
                        'route_waiting': p.get('route_waiting', False),
                        'waiting_for': p.get('waiting_for'),
+                       'dodging_for': p.get('dodging_for'),
                        'junction_reached': name in self.junction_reached}
                 for name, p in self.robots.items()
                 if now - p['seen_at'] < PEER_TIMEOUT_SECONDS

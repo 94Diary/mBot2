@@ -961,6 +961,43 @@ class StartBoxQuestTest(unittest.TestCase):
         self.assertNotIn(1, node['branches'])  # no north arm
         self.assertEqual('left', decision['choice'])
 
+    def test_corner_scanned_twice_is_kept_a_corner(self):
+        # MapSwarm1 p42 J52: a corner (east in, south out) scanned as
+        # straight at -135 deg and left at -114 deg. As a JUNCTION every
+        # later robot stopped to ask there (six requests); a CORNER is
+        # rounded without stopping.
+        self.pose('mbot1', 1.0, state='CENTERING')
+        decision = self.ledger.request_branch({
+            'robot': 'mbot1', 'request_id': 'r1', 'x': 1.0, 'y': 0.0,
+            'approach_heading': -2.98,
+            'choices': [{'name': 'straight', 'heading': -2.36},
+                        {'name': 'left', 'heading': -1.99},
+                        {'name': 'back', 'heading': 0.16}]}, 10.0)
+        node = self.ledger.junctions[decision['junction_id']]
+        self.assertEqual('CORNER', node['kind'])
+        self.assertEqual({0, 3}, set(node['branches']))
+        self.assertEqual('left', decision['choice'])
+
+    def test_two_real_exits_stay_a_junction(self):
+        self.pose('mbot1', 1.0, state='CENTERING')
+        decision = self.ledger.request_branch({
+            'robot': 'mbot1', 'request_id': 'r1', 'x': 1.0, 'y': 0.0,
+            'approach_heading': math.pi,
+            'choices': [{'name': 'straight', 'heading': math.pi},
+                        {'name': 'left', 'heading': -math.pi / 2},
+                        {'name': 'back', 'heading': 0.0}]}, 10.0)
+        self.assertEqual('JUNCTION', self.ledger.junctions[decision['junction_id']]['kind'])
+
+    def test_one_exit_straight_on_is_not_a_corner(self):
+        # Only the way ahead left: no turn here, so no corner either.
+        self.pose('mbot1', 1.0, state='CENTERING')
+        decision = self.ledger.request_branch({
+            'robot': 'mbot1', 'request_id': 'r1', 'x': 1.0, 'y': 0.0,
+            'approach_heading': math.pi,
+            'choices': [{'name': 'straight', 'heading': math.pi},
+                        {'name': 'back', 'heading': 0.0}]}, 10.0)
+        self.assertEqual('JUNCTION', self.ledger.junctions[decision['junction_id']]['kind'])
+
     def test_no_quest_up_the_arm_the_robot_came_by(self):
         # The arm mbot2 came along was also seen as an exit by mbot1's scan,
         # so it is still unexplored work, but never mbot2's: it would be told

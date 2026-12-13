@@ -175,6 +175,10 @@ TRAIL_UPDATE_SECONDS = 1.0
 SCAN_LIMIT_RAD = math.radians(130)
 SCAN_STRAIGHT_MAX_RAD = math.radians(40)  # |θ| ≤ 40° is the straight arm
 SCAN_SIDE_MIN_RAD = math.radians(50)      # 50°..130° is a side arm
+# Two scanned exits closer than this are one line whose hits fell into two
+# bins (lines meet at right angles); same tolerance as the coordinator's
+# TWIN_ARM_RAD. MapSwarm1 p42 J52: a corner seen as straight 35° + left 57°.
+SCAN_TWIN_EXIT_RAD = math.radians(50)
 CENTER_TOLERANCE_M = 0.02
 # Centring on a point (before a scan or a turn) that takes longer than this
 # (s, wall clock, as the loop's other timers) is given up: the robot carries

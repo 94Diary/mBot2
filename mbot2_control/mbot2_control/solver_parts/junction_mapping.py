@@ -11,6 +11,7 @@ from .config import (
     SCAN_LIMIT_RAD,
     SCAN_STRAIGHT_MAX_RAD,
     SCAN_SIDE_MIN_RAD,
+    SCAN_TWIN_EXIT_RAD,
     LOOKAHEAD_M,
     KNOWN_NODE_RADIUS_M,
     TEAM_MAP_FRESH_SECONDS,
@@ -465,13 +466,41 @@ class JunctionMappingMixin:
                     return node['id'], other['id']
         return None
 
+    @staticmethod
+    def _merge_twin_exits(exits, world_h0):
+        """Drop the second of two scanned exits that are one line seen twice."""
+        # The hits of one arm can straddle the 40-50 deg gap between the
+        # straight and a side bin (a pivot short of the corner sees the arm
+        # ahead-left). MapSwarm1 p42 J52: a corner scanned as straight 35 deg
+        # and left 57 deg made the robot ask the team, the corner became a
+        # junction, and five robots stopped to ask there. Keep the exit
+        # closer to a grid direction, as the coordinator's _merge_twin_arms.
+        def off_grid(theta):
+            heading = world_h0 + theta
+            return abs(heading - round(heading / (math.pi / 2)) * (math.pi / 2))
+        merged = dict(exits)
+        for side in ('left', 'right'):
+            if ('straight' in merged and side in merged and
+                    abs(merged[side] - merged['straight']) < SCAN_TWIN_EXIT_RAD):
+                # A tie keeps the side: hits that far round mean a turn.
+                drop = ('straight' if off_grid(merged['straight']) >= off_grid(merged[side])
+                        else side)
+                del merged[drop]
+        return merged
+
     def _finish_junction_scan(self):
-        exits = {name: sum(angles) / len(angles)
-                 for name, angles in self.scan_hits.items() if angles}
-        if self.driveover_guess is not None:
-            self._log_driveover(set(exits))
         h0 = self.scan_heading
         world_h0 = h0 + angle_difference(self._world_pose()[2], self.pose[2])
+        found = {name: sum(angles) / len(angles)
+                 for name, angles in self.scan_hits.items() if angles}
+        exits = self._merge_twin_exits(found, world_h0)
+        if len(exits) < len(found):
+            self.get_logger().info(
+                'สแกนเห็นทางเดียวกันสองครั้ง: ' + ' '.join(
+                    f'{name}={math.degrees(theta):.0f}°' for name, theta in found.items())
+                + f' → ใช้ {self._exit_code(exits)}')
+        if self.driveover_guess is not None:
+            self._log_driveover(set(exits))
         labels = {'left': 'ซ้าย', 'straight': 'ตรง', 'right': 'ขวา'}
         self.get_logger().info(
             'สแกนแยก: ' + ' '.join(

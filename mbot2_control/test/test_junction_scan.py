@@ -698,6 +698,32 @@ class BlackJunctionScanTest(unittest.TestCase):
         self.assertAlmostEqual(0.0, corners[0]['approach_heading'], delta=0.1)
         self.assertAlmostEqual(0.5, corners[0]['x'], delta=0.03)
 
+    def test_corner_seen_as_two_close_exits_is_a_corner_not_asked(self):
+        # MapSwarm1 p42 J52: the hits of one arm fell into the straight bin
+        # (35 deg) and the left bin (57 deg). Two exits made the robot ask
+        # the team and the corner became a junction for every later robot.
+        self.use_team()
+        self.drive([INBOUND, LEFT],
+                   until=lambda: self.node.state == maze_solver.JUNCTION_SCAN)
+        self.node.scan_phases = []
+        self.node.scan_hits = {'straight': [math.radians(30), math.radians(40)],
+                               'left': [math.radians(52), math.radians(62)],
+                               'right': []}
+        self.node._finish_junction_scan()
+        self.assertEqual([], self.branch_requests())
+        corners = self.node_reports('CORNER')
+        self.assertEqual(1, len(corners))
+        self.assertAlmostEqual(math.radians(57), maze_solver.angle_difference(
+            corners[0]['exit_heading'], corners[0]['approach_heading']), delta=0.05)
+
+    def test_real_straight_and_side_exits_are_not_merged(self):
+        merge = maze_solver.MazeSolver._merge_twin_exits
+        exits = {'straight': math.radians(3), 'left': math.radians(80)}
+        self.assertEqual(exits, merge(exits, 0.0))
+        self.assertEqual({'right': math.radians(-60)},
+                         merge({'straight': math.radians(-35),
+                                'right': math.radians(-60)}, 0.0))
+
     def test_false_trigger_is_not_reported(self):
         self.node.driveover_junctions = False  # a speck fools a drive-over
         self.use_team()
@@ -1526,6 +1552,41 @@ class BlackJunctionScanTest(unittest.TestCase):
             self.robot.tick()
         self.assertNotEqual(maze_solver.FOLLOW, self.node.state)
 
+    def test_waits_longer_for_a_peer_hiding_for_us(self):
+        # seed7 p48: mbot2 dodged mbot1 into an arm of J24, lost the line on
+        # the turn and stood still; mbot1 turned back after the usual wait,
+        # though mbot2 was making room for it. A dodger gets the long wait.
+        x = self.node.pose[0]
+        self.clearance_setup(x + 0.25, 0.0, 0.0, state=maze_solver.LINE_LOST)
+        self.node.team_peers['mbot0']['dodging_for'] = self.node.robot_id
+        for _ in range(int(maze_solver.PEER_WAIT_TURN_BACK_SECONDS * 10) + 20):
+            self.robot.tick()
+        self.assertEqual(maze_solver.FOLLOW, self.node.state)
+        for _ in range(int((maze_solver.LOST_PEER_WAIT_SECONDS
+                            - maze_solver.PEER_WAIT_TURN_BACK_SECONDS) * 10) + 20):
+            self.robot.tick()
+        self.assertNotEqual(maze_solver.FOLLOW, self.node.state)  # stuck for good
+
+    def test_peer_hiding_for_someone_else_gets_the_usual_wait(self):
+        x = self.node.pose[0]
+        self.clearance_setup(x + 0.25, 0.0, 0.0, state=maze_solver.LINE_LOST)
+        self.node.team_peers['mbot0']['dodging_for'] = 'mbot7'
+        for _ in range(int(maze_solver.PEER_WAIT_TURN_BACK_SECONDS * 10) + 20):
+            self.robot.tick()
+        self.assertNotEqual(maze_solver.FOLLOW, self.node.state)
+
+    def test_head_on_with_a_dodger_only_the_dodger_turns(self):
+        # Both read the same dodge flag, so both agree on who gives way.
+        peer = {'x': 0.5, 'y': 0.0, 'heading': math.pi, 'state': maze_solver.FOLLOW,
+                'route_order': 0, 'dodging_for': self.node.robot_id}
+        self.node.team_route_order = 9  # by route order we would turn
+        self.assertTrue(self.node._peer_has_priority('mbot0', peer))
+        self.assertFalse(self.node._should_turn_back('mbot0', peer))
+        peer.update(route_order=9, dodging_for=None)
+        self.node.team_route_order = 0  # by route order the peer would turn
+        self.node.escape = {'local': True, 'peer': 'mbot0'}
+        self.assertTrue(self.node._should_turn_back('mbot0', peer))
+
     def test_returning_robot_waits_instead_of_turning_back(self):
         x = self.node.pose[0]
         self.clearance_setup(x + 0.25, 0.0, 0.0, state=maze_solver.LINE_LOST)
@@ -2156,6 +2217,14 @@ class BlackJunctionScanTest(unittest.TestCase):
         self.assertNotIn('RELEASE_BRANCH', [r.get('type') for r in self.reports])
         self.assertNotIn('HIDDEN', [r.get('type') for r in self.reports])
         self.assertIsNotNone(self.node.active_team_branch)
+
+    def test_dodging_robot_tells_the_team_who_it_hides_for(self):
+        # So the teammate waits for it instead of turning back (seed7 p48).
+        self.dodge_into_hiding()
+        for _ in range(6):  # POSE goes out every 0.5 s
+            self.robot.tick()
+        poses = [r for r in self.reports if r.get('type') == 'POSE']
+        self.assertEqual('mbot3', poses[-1]['dodging_for'])
 
     def test_after_the_teammate_passes_the_robot_carries_on_its_way(self):
         self.dodge_into_hiding()

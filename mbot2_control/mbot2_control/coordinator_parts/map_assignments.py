@@ -54,6 +54,7 @@ class MapAssignmentsMixin:
             'backing_out': bool(report.get('backing_out', False)),
             'route_waiting': bool(report.get('route_waiting', False)),
             'waiting_for': report.get('waiting_for'),
+            'dodging_for': report.get('dodging_for'),
             'route_order': route_order,
             'seen_at': now,
         }

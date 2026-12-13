@@ -315,7 +315,10 @@
         <!-- pitch +90deg: rotates the sensor's forward (+x) axis to point straight down (-z) -->
         <pose>0 0 0 0 1.5707963 0</pose>
         <topic>${topic_namespace}/quad_rgb_${idx}/image</topic>
-        <update_rate>15</update_rate>
+        <!-- 25 Hz: at 0.55 m/s the robot moves 2.2 cm per frame, under the
+             2.5 cm line width. At 15 Hz (3.7 cm per frame) an outer sensor
+             stepped over side arms: seed7 p45 mbot2 drove through J2 unseen. -->
+        <update_rate>25</update_rate>
         <always_on>true</always_on>
         <visualize>false</visualize>
         <camera>
